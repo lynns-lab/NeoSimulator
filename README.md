@@ -12,7 +12,7 @@ Apple TV, and Apple Vision Pro simulators.
 You'll need an Apple silicon Mac running macOS 26.4 or later, Xcode 27 or later,
 and a simulator runtime installed in Xcode.
 
-Download the DMG from [Releases](https://github.com/lynnswap/NeoSimulator/releases)
+Download the DMG from [Releases](https://github.com/lynns-lab/NeoSimulator/releases)
 and drag **NeoSimulator.app** to **Applications**.
 
 On launch, NeoSimulator sets itself as Xcode's preferred display host. Quitting

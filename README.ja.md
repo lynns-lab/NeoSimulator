@@ -10,7 +10,7 @@ NeoSimulator は、iPhone、iPad、Apple Watch、Apple TV、Apple Vision Pro の
 
 Apple シリコン搭載の Mac、macOS 26.4 以降、Xcode 27 以降が必要です。使いたいシミュレータのランタイムを Xcode でインストールしてください。
 
-[Releases](https://github.com/lynnswap/NeoSimulator/releases) から DMG をダウンロードし、**NeoSimulator.app** を「アプリケーション」フォルダにドラッグします。
+[Releases](https://github.com/lynns-lab/NeoSimulator/releases) から DMG をダウンロードし、**NeoSimulator.app** を「アプリケーション」フォルダにドラッグします。
 
 NeoSimulator を起動すると、Xcode のシミュレータの表示先が NeoSimulator に変わります。この設定は終了後も残ります。元に戻すには、アンインストールする前に **Settings → General → Restore Original Settings…** を選んでください。
 
