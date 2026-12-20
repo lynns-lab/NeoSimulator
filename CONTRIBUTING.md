@@ -2,7 +2,7 @@
 
 ## Report a bug
 
-In [GitHub Issues](https://github.com/lynnswap/NeoSimulator/issues), check for an existing report. Include
+In [GitHub Issues](https://github.com/lynns-lab/NeoSimulator/issues), check for an existing report. Include
 steps to reproduce, the expected and actual behavior, and your NeoSimulator, Xcode, and macOS versions.
 For device issues, also give the model and runtime or device OS version.
 

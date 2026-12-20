@@ -11,7 +11,3 @@ Build macOS apps with the NeoSimulator SDK.
 ### SDK
 
 - <doc:UsingTheSDK>
-
-### Project internals
-
-- <doc:Architecture>
