@@ -102,38 +102,28 @@ class ReleaseSigningTests(unittest.TestCase):
             with self.assertRaisesRegex(sign_release.ReleaseError, "ad hoc"):
                 sign_release.validate_app(self.tools, self.mount, "v1.2.3", "7")
 
-    def test_resigning_applies_each_signing_profile(self):
-        credentials = sign_release.SigningCredentials(Path("fixture.keychain"), "A" * 40, Path("fixture.p8"))
-        identifiers = {self.helper: "NeoSimulatorGuestSettings-generated-uuid", self.renderer: sign_release.RENDERER_IDENTIFIER,
-                       self.plugin: sign_release.PLUGIN_IDENTIFIER, self.app: sign_release.APP_IDENTIFIER}
-        profiles = {}
-        flags = {}
-        identities = {}
-        def result(arguments, operation, **kwargs):
-            path = Path(arguments[-1])
-            if "--sign" in arguments:
-                if "--identifier" in arguments:
-                    identifiers[path] = arguments[arguments.index("--identifier") + 1]
-                profiles[path] = plistlib.loads(Path(arguments[arguments.index("--entitlements") + 1]).read_bytes()) if "--entitlements" in arguments else {}
-                identities[path] = arguments[arguments.index("--sign") + 1]
-                flags[path] = "0x10000" if "--options" in arguments and arguments[arguments.index("--options") + 1] == "runtime" else "0x0"
-            if "--verbose=4" in arguments:
-                signature = "Signature=adhoc\n" if identities[path] == "-" else ""
-                metadata = f"Identifier={identifiers[path]}\n{signature}TeamIdentifier=ABCDEFGHIJ\nAuthority=Developer ID Application: Fixture (ABCDEFGHIJ)\nTimestamp=2026-10-29\nflags={flags[path]}\n"
-                return sign_release.NativeResult(b"", metadata.encode(), 0)
-            if "--display" in arguments and "--entitlements" in arguments:
-                return sign_release.NativeResult(plistlib.dumps(profiles[path]), b"", 0)
-            return self.native_result(arguments, operation, **kwargs)
-        with patch.object(self.tools, "run", side_effect=result) as run:
-            sign_release.sign_application(self.tools, self.app, credentials, "ABCDEFGHIJ")
-        signing = [call.args[0] for call in run.call_args_list if "--sign" in call.args[0]]
-        self.assertEqual([Path(call[-1]) for call in signing], [self.helper, self.renderer, self.plugin, self.app])
-        self.assertEqual(signing[0][signing[0].index("--sign") + 1], "-")
-        self.assertTrue(all(call[call.index("--sign") + 1] == credentials.certificate_sha1 for call in signing[1:]))
-        self.assertEqual(Path(signing[0][signing[0].index("--entitlements") + 1]), sign_release.GUEST_SETTINGS_ENTITLEMENTS_PATH)
-        self.assertEqual(signing[0][signing[0].index("--identifier") + 1], sign_release.GUEST_SETTINGS_NAME)
-        self.assertEqual(Path(signing[3][signing[3].index("--entitlements") + 1]), sign_release.MANAGER_ENTITLEMENTS_PATH)
-        self.assertTrue(all("--identifier" not in call for call in signing[1:]))
+    def test_manager_signs_only_the_mac_bundles(self):
+        receipt = dict(signing_certificate_sha1="A" * 40, notary_submission_id="61515cfa-3f6a-4125-a5b9-a66bc2874d0c")
+        response = sign_release.NativeResult(json.dumps(receipt).encode(), b"", 0)
+        client = self.mount / "sign-release.swift"
+        output = self.mount / "signed.zip"
+        with patch.object(self.tools, "run", return_value=response) as run:
+            result = sign_release.sign_product(self.tools, client, "ABCDEFGHIJ", self.app, output)
+        self.assertEqual(result, (receipt["signing_certificate_sha1"], receipt["notary_submission_id"]))
+        self.assertEqual(run.call_args.args[0], [
+            "/usr/bin/swift", str(client), "ABCDEFGHIJ", str(self.app), str(output),
+            str(self.renderer.relative_to(self.app)), str(self.plugin.relative_to(self.app)),
+        ])
+
+    def test_disk_image_does_not_inherit_nested_signing_targets(self):
+        response = sign_release.NativeResult(b"{}", b"", 0)
+        image = self.mount / "NeoSimulator.dmg"
+        output = self.mount / "signed.dmg"
+        with patch.object(self.tools, "run", return_value=response) as run:
+            with self.assertRaisesRegex(sign_release.ReleaseError, "receipt"):
+                sign_release.sign_product(self.tools, Path("client.swift"), "ABCDEFGHIJ", image, output)
+        self.assertEqual(run.call_args.args[0][-2:], [str(image), str(output)])
+        run.assert_called_once()
 
 
 class BuildScriptSigningTests(unittest.TestCase):

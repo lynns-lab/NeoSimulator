@@ -4,8 +4,6 @@
 from __future__ import annotations
 
 import argparse
-import base64
-import binascii
 from contextlib import contextmanager
 from dataclasses import dataclass
 import hashlib
@@ -14,8 +12,6 @@ import os
 from pathlib import Path
 import plistlib
 import re
-import secrets
-import shlex
 import shutil
 import signal
 import stat
@@ -47,7 +43,6 @@ GUEST_SETTINGS_ENTITLEMENTS_PATH = Path(__file__).resolve().parents[1] / "App" /
 # and does not merge them with the macOS signature.
 GUEST_SETTINGS_SIMULATOR_ENTITLEMENTS = ("com.apple.frontboard.launchapplications", "com.apple.frontboard.shutdown")
 APPLICATIONS_LINK = "\u200b"
-SECRET_NAMES = ("DEVELOPER_ID_P12_BASE64", "DEVELOPER_ID_P12_PASSWORD", "NOTARY_API_PRIVATE_KEY")
 VERSION_PATTERN = r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*)?"
 MACHO_MAGICS = {bytes.fromhex(value) for value in (
     "feedface", "cefaedfe", "feedfacf", "cffaedfe", "cafebabe", "bebafeca", "cafebabf", "bfbafeca",
@@ -62,41 +57,21 @@ class ReleaseError(Exception):
 class NativeResult:
     stdout: bytes
     stderr: bytes
-    returncode: int | None
+    returncode: int
 
 
 class NativeTools:
-    """Own child environments and keep command arguments out of error reporting."""
-
-    def __init__(self):
-        self.redactions: list[str] = []
-
-    def run(self, arguments: list[str], operation: str, *, allow_failure=False, timeout=300) -> NativeResult:
-        environment = {name: os.environ[name] for name in os.environ if name not in SECRET_NAMES}
+    def run(self, arguments: list[str], operation: str, *, timeout=300) -> NativeResult:
         try:
-            completed = subprocess.run(arguments, capture_output=True, env=environment, timeout=timeout)
-            result = NativeResult(completed.stdout, completed.stderr, completed.returncode)
-        except subprocess.TimeoutExpired as error:
-            result = NativeResult(error.stdout or b"", error.stderr or b"", None)
+            result = subprocess.run(arguments, capture_output=True, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            raise ReleaseError(f"{operation} timed out.") from None
         except OSError:
             raise ReleaseError(f"{operation}: could not start the native tool.") from None
-        if not allow_failure and result.returncode != 0:
-            reason = "timed out" if result.returncode is None else f"failed with exit code {result.returncode}"
-            detail = " ".join(self.redact(result.stderr.decode("utf-8", errors="replace")).split())[:4000]
-            raise ReleaseError(f"{operation}: {reason}." + (f" {detail}" if detail else "")) from None
-        return result
-
-    def redact(self, value):
-        if isinstance(value, str):
-            for secret in self.redactions:
-                value = value.replace(secret, "[REDACTED]")
-                value = value.replace(json.dumps(secret)[1:-1], "[REDACTED]")
-            return value
-        if isinstance(value, list):
-            return [self.redact(item) for item in value]
-        if isinstance(value, dict):
-            return {self.redact(key): self.redact(item) for key, item in value.items()}
-        return value
+        if result.returncode != 0:
+            detail = " ".join(result.stderr.decode("utf-8", errors="replace").split())[:4000]
+            raise ReleaseError(f"{operation} failed with exit code {result.returncode}. " + detail)
+        return NativeResult(result.stdout, result.stderr, result.returncode)
 
 
 def digest(path: Path) -> str:
@@ -128,7 +103,10 @@ def preflight(arguments: argparse.Namespace) -> dict[str, str]:
     if not re.fullmatch(r"[0-9a-f]{40}", arguments.source_sha):
         raise ReleaseError("The source SHA must be a full lowercase Git commit SHA.")
     expected_environment = {
-        "GITHUB_ACTIONS": "true", "RUNNER_ENVIRONMENT": "github-hosted",
+        "GITHUB_ACTIONS": "true", "RUNNER_ENVIRONMENT": "self-hosted",
+        "GITHUB_REPOSITORY_ID": "1349004440", "GITHUB_REPOSITORY_OWNER_ID": "350999201",
+        "GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_WORKFLOW_SHA": arguments.source_sha,
+        "GITHUB_WORKFLOW_REF": f"{os.environ.get('GITHUB_REPOSITORY')}/.github/workflows/release.yml@refs/heads/main",
         "GITHUB_REF": "refs/heads/main", "GITHUB_SHA": arguments.source_sha,
     }
     for name, expected in expected_environment.items():
@@ -138,8 +116,7 @@ def preflight(arguments: argparse.Namespace) -> dict[str, str]:
     for name, pattern in {
         "GITHUB_REPOSITORY": r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+",
         "GITHUB_RUN_ID": r"[1-9][0-9]*", "GITHUB_RUN_ATTEMPT": r"[1-9][0-9]*", "GITHUB_RUN_NUMBER": r"[1-9][0-9]*",
-        "APPLE_TEAM_ID": r"[A-Z0-9]{10}", "NOTARY_API_KEY_ID": r"[A-Z0-9]{10,}",
-        "NOTARY_API_ISSUER_ID": r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}",
+        "APPLE_TEAM_ID": r"[A-Z0-9]{10}",
     }.items():
         value = os.environ.get(name, "")
         if not re.fullmatch(pattern, value):
@@ -292,8 +269,7 @@ def validate_entitlements(tools: NativeTools, path: Path, expected: tuple[str, .
 
 def make_writable_image(tools: NativeTools, source: Path, destination: Path, capacity: int, executable_size: int) -> None:
     tools.run(["/usr/bin/hdiutil", "convert", str(source), "-format", "UDRW", "-o", str(destination)], "Convert writable image")
-    # codesign writes a full .cstemp executable next to the original. The input
-    # DMG is tightly sized, so merely converting its format cannot support signing.
+    # Leave space for the signed bundle and its stapled ticket on the original filesystem.
     megabyte = 1024 * 1024
     expanded = max(capacity * 2, capacity + executable_size + 64 * megabyte)
     expanded = (expanded + megabyte - 1) // megabyte * megabyte
@@ -308,110 +284,6 @@ def compress_image(tools: NativeTools, source: Path, destination: Path) -> None:
     ], "Compress release image")
     tools.run(["/usr/bin/hdiutil", "verify", str(destination)], "Verify compressed image")
     image_information(tools, destination, "UDZO")
-
-
-@dataclass(frozen=True)
-class SigningCredentials:
-    keychain: Path
-    certificate_sha1: str
-    notary_key: Path
-
-
-def signing_identity(output: bytes, team: str) -> str:
-    text = output.decode("utf-8", errors="replace")
-    identities = re.findall(r'^\s*\d+\)\s+([A-Fa-f0-9]{40})\s+"([^"\r\n]+)"\s*$', text, re.MULTILINE)
-    if (len(identities) != 1 or not re.search(r"^\s*1 valid identities found\s*$", text, re.MULTILINE)
-            or not identities[0][1].startswith("Developer ID Application: ")
-            or not identities[0][1].endswith(f" ({team})")):
-        raise ReleaseError("The temporary keychain must contain exactly one valid Developer ID Application identity for APPLE_TEAM_ID.")
-    return identities[0][0].upper()
-
-
-@contextmanager
-def searchable_keychain(tools: NativeTools, keychain: Path):
-    original = shlex.split(tools.run(
-        ["/usr/bin/security", "list-keychains", "-d", "user"], "Read keychain search list",
-    ).stdout.decode("utf-8"))
-    try:
-        # An explicit codesign --keychain still requires membership in the user's search list.
-        tools.run([
-            "/usr/bin/security", "list-keychains", "-d", "user", "-s", *original, str(keychain),
-        ], "Include temporary signing keychain")
-        yield
-    finally:
-        tools.run([
-            "/usr/bin/security", "list-keychains", "-d", "user", "-s", *original,
-        ], "Restore keychain search list")
-
-
-@contextmanager
-def temporary_credentials(tools: NativeTools, parent: Path, configuration: dict[str, str]):
-    with tempfile.TemporaryDirectory(prefix="credentials-", dir=parent) as directory:
-        root = Path(directory)
-        keychain = root / "signing.keychain-db"
-        created = False
-        try:
-            values = {}
-            for name in SECRET_NAMES:
-                value = os.environ.pop(name, "")
-                if not value:
-                    raise ReleaseError(f"{name} is required for release signing.")
-                values[name] = value
-                tools.redactions.append(value)
-            try:
-                encoded_p12 = "".join(values["DEVELOPER_ID_P12_BASE64"].split())
-                if not encoded_p12:
-                    raise ReleaseError("DEVELOPER_ID_P12_BASE64 is empty.")
-                tools.redactions.append(encoded_p12)
-                p12_bytes = base64.b64decode(encoded_p12, validate=True)
-            except (ValueError, binascii.Error):
-                raise ReleaseError("DEVELOPER_ID_P12_BASE64 must contain valid base64.") from None
-            pem = values["NOTARY_API_PRIVATE_KEY"].strip()
-            if not (pem.startswith("-----BEGIN PRIVATE KEY-----\n") and pem.endswith("\n-----END PRIVATE KEY-----")):
-                raise ReleaseError("NOTARY_API_PRIVATE_KEY must contain a PKCS#8 PEM private key.")
-            tools.redactions.append(pem)
-            p12 = root / "identity.p12"
-            notary_key = root / "notary.p8"
-            for path, data in ((p12, p12_bytes), (notary_key, (pem + "\n").encode())):
-                with path.open("xb") as output:
-                    path.chmod(0o600)
-                    output.write(data)
-            password = secrets.token_urlsafe(48)
-            tools.redactions.append(password)
-            tools.run(["/usr/bin/security", "create-keychain", "-p", password, str(keychain)], "Create temporary signing keychain")
-            created = True
-            tools.run(["/usr/bin/security", "set-keychain-settings", "-lut", "21600", str(keychain)], "Configure temporary signing keychain")
-            tools.run(["/usr/bin/security", "unlock-keychain", "-p", password, str(keychain)], "Unlock temporary signing keychain")
-            tools.run([
-                "/usr/bin/security", "import", str(p12), "-k", str(keychain), "-f", "pkcs12", "-x",
-                "-P", values["DEVELOPER_ID_P12_PASSWORD"], "-T", "/usr/bin/codesign",
-            ], "Import release signing identity")
-            p12.unlink()
-            identity = signing_identity(tools.run([
-                "/usr/bin/security", "find-identity", "-v", "-p", "codesigning", str(keychain),
-            ], "Validate imported signing identity").stdout, configuration["APPLE_TEAM_ID"])
-            tools.run([
-                "/usr/bin/security", "set-key-partition-list", "-S", "apple-tool:,apple:,codesign:",
-                "-s", "-k", password, str(keychain),
-            ], "Authorize codesign for the imported key")
-            with searchable_keychain(tools, keychain):
-                yield SigningCredentials(keychain, identity, notary_key)
-        finally:
-            try:
-                if created or keychain.exists():
-                    tools.run(["/usr/bin/security", "delete-keychain", str(keychain)], "Delete temporary signing keychain")
-            finally:
-                for name in SECRET_NAMES:
-                    os.environ.pop(name, None)
-
-
-def sign(tools: NativeTools, path: Path, credentials: SigningCredentials, *, app: bool, entitlements: Path | None = None) -> None:
-    arguments = ["/usr/bin/codesign", "--force", "--timestamp", "--keychain", str(credentials.keychain),
-                 "--sign", credentials.certificate_sha1]
-    arguments += ["--options", "runtime"] if app else ["--identifier", f"{APP_IDENTIFIER}.dmg"]
-    if entitlements:
-        arguments += ["--entitlements", str(entitlements)]
-    tools.run([*arguments, str(path)], "Sign release app" if app else "Sign release DMG")
 
 
 def verify_developer_id(tools: NativeTools, path: Path, team: str, *, app: bool, identifier: str | None = None) -> None:
@@ -441,88 +313,41 @@ def verify_guest_settings_signature(tools: NativeTools, helper: Path) -> None:
         raise ReleaseError("The simulator helper must retain its ad hoc signature and runtime flag.")
 
 
-def sign_application(tools: NativeTools, app: Path, credentials: SigningCredentials, team: str) -> None:
-    renderer = app / "Contents" / "Applications" / f"{RENDERER_NAME}.app"
-    plugin = app / "Contents" / "PlugIns" / f"{PLUGIN_NAME}.devicekitplugin"
-    helper = app / "Contents" / "Resources" / GUEST_SETTINGS_NAME
-    # The notary service omits simulator code. Signing it with Developer ID would
-    # require a macOS notarization ticket that it cannot receive.
-    tools.run([
-        "/usr/bin/codesign", "--force", "--options", "runtime", "--identifier", GUEST_SETTINGS_NAME,
-        "--entitlements", str(GUEST_SETTINGS_ENTITLEMENTS_PATH), "--sign", "-", "--timestamp=none", str(helper),
-    ], "Sign simulator settings helper")
-    verify_guest_settings_signature(tools, helper)
-    validate_entitlements(tools, helper, GUEST_SETTINGS_ENTITLEMENTS, guest_helper=True)
-    # Seal nested code before its containing bundle; --deep signing can silently
-    # apply the manager's signing profile to the renderer and the DeviceKit plugin.
-    for bundle, identifier, entitlements_path, entitlements in (
-        (renderer, RENDERER_IDENTIFIER, None, ()), (plugin, PLUGIN_IDENTIFIER, None, ()),
-        (app, APP_IDENTIFIER, MANAGER_ENTITLEMENTS_PATH, MANAGER_ENTITLEMENTS),
-    ):
-        sign(tools, bundle, credentials, app=True, entitlements=entitlements_path)
-        verify_developer_id(tools, bundle, team, app=True, identifier=identifier)
-        validate_entitlements(tools, bundle, entitlements)
-
-
-def parse_json(payload: bytes) -> dict | None:
+def sign_product(tools: NativeTools, client: Path, team: str, product: Path, output: Path) -> tuple[str, str]:
+    targets = []
+    if product.name == APP_BUNDLE:
+        # The simulator-only helper keeps its ad hoc signature from build-release.sh.
+        targets = [f"Contents/Applications/{RENDERER_NAME}.app", f"Contents/PlugIns/{PLUGIN_NAME}.devicekitplugin"]
+    result = tools.run(["/usr/bin/swift", str(client), team, str(product), str(output), *targets],
+                       f"Sign and notarize {product.name} on XcodeHomeCloud", timeout=2100)
     try:
-        value = json.loads(payload)
-    except (ValueError, UnicodeDecodeError):
-        return None
-    return value if isinstance(value, dict) else None
-
-
-def diagnostic(tools: NativeTools, name: str, value: dict) -> None:
-    directory = os.environ.get("RELEASE_DIAGNOSTICS_DIRECTORY")
-    if directory:
-        root = Path(directory)
-        root.mkdir(parents=True, exist_ok=True)
-        (root / name).write_text(json.dumps(tools.redact(value), indent=2, sort_keys=True) + "\n")
-
-
-def notarize(tools: NativeTools, image: Path, credentials: SigningCredentials, configuration: dict[str, str]) -> str:
-    authentication = ["--key", str(credentials.notary_key), "--key-id", configuration["NOTARY_API_KEY_ID"],
-                      "--issuer", configuration["NOTARY_API_ISSUER_ID"]]
-    submitted = tools.run([
-        "/usr/bin/xcrun", "notarytool", "submit", str(image), *authentication,
-        "--wait", "--timeout", "30m", "--output-format", "json",
-    ], "Submit image for notarization", allow_failure=True, timeout=2100)
-    response = parse_json(submitted.stdout)
-    diagnostic(tools, "notary-submission.json", {
-        "exit_code": submitted.returncode, "response": response,
-        "stderr": submitted.stderr.decode("utf-8", errors="replace"),
-        "unparsed_stdout": submitted.stdout.decode("utf-8", errors="replace") if response is None else None,
-    })
-    submission_id = response.get("id") if response else None
-    try:
-        if not isinstance(submission_id, str) or str(uuid.UUID(submission_id)) != submission_id:
+        receipt = json.loads(result.stdout)
+        certificate = receipt["signing_certificate_sha1"]
+        submission = str(uuid.UUID(receipt["notary_submission_id"]))
+        if not re.fullmatch(r"[0-9a-fA-F]{40}", certificate):
             raise ValueError
-    except ValueError:
-        raise ReleaseError("Notarization did not return a valid submission ID. Inspect diagnostics before any manual retry.") from None
-    status = response.get("status")
-    if status in ("Accepted", "Invalid"):
-        logged = tools.run([
-            "/usr/bin/xcrun", "notarytool", "log", submission_id, *authentication,
-        ], "Retrieve notarization log", allow_failure=True)
-        log = parse_json(logged.stdout)
-        diagnostic(tools, "notary-log.json", {
-            "exit_code": logged.returncode, "log": log,
-            "stderr": logged.stderr.decode("utf-8", errors="replace"),
-            "unparsed_stdout": logged.stdout.decode("utf-8", errors="replace") if log is None else None,
-        })
-        if logged.returncode != 0 or not log:
-            raise ReleaseError(f"Could not retrieve the notarization log for submission {submission_id}.")
-        if log.get("jobId") != submission_id or log.get("status") != status or log.get("sha256") != digest(image):
-            raise ReleaseError("The notarization log does not match the submitted image and result.")
-    if submitted.returncode != 0 or status != "Accepted":
-        raise ReleaseError(f"Notarization was not successfully Accepted for submission {submission_id}. No automatic resubmission was attempted.")
-    tools.run(["/usr/bin/xcrun", "stapler", "staple", str(image)], "Staple notarization ticket")
-    tools.run(["/usr/bin/xcrun", "stapler", "validate", str(image)], "Validate notarization ticket")
-    return submission_id
+    except (KeyError, ValueError, TypeError, AttributeError):
+        raise ReleaseError("Missing or invalid XcodeHomeCloud signing receipt.") from None
+    diagnostics = os.environ.get("RELEASE_DIAGNOSTICS_DIRECTORY")
+    if diagnostics:
+        directory = Path(diagnostics)
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / f"{product.name}.json").write_bytes(result.stdout)
+    return certificate, submission
+
+
+def verify_application(tools: NativeTools, app: Path, team: str) -> None:
+    verify_developer_id(tools, app, team, app=True)
+    verify_developer_id(tools, app / "Contents" / "Applications" / f"{RENDERER_NAME}.app",
+                        team, app=True, identifier=RENDERER_IDENTIFIER)
+    verify_developer_id(tools, app / "Contents" / "PlugIns" / f"{PLUGIN_NAME}.devicekitplugin",
+                        team, app=True, identifier=PLUGIN_IDENTIFIER)
+    tools.run(["/usr/bin/xcrun", "stapler", "validate", str(app)], "Validate app ticket")
 
 
 def prepare_release(arguments: argparse.Namespace) -> Path:
     configuration = preflight(arguments)
+    team = configuration["APPLE_TEAM_ID"]
     tools = NativeTools()
     output = arguments.output_directory.resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -538,37 +363,41 @@ def prepare_release(arguments: argparse.Namespace) -> Path:
                 app = validate_app(tools, mount, arguments.version, configuration["GITHUB_RUN_NUMBER"])
                 layout = layout_contents(mount)
                 executable_size = (app / "Contents" / "MacOS" / APP_NAME).stat().st_size
+                signed_app = scratch / "app.zip"
+                app_certificate, _ = sign_product(tools, arguments.client, team, app, signed_app)
             writable = scratch / "writable.dmg"
             make_writable_image(tools, arguments.input_dmg, writable, capacity, executable_size)
-            with temporary_credentials(tools, scratch, configuration) as credentials:
-                with mounted_image(tools, writable, scratch / "signing-mount", readonly=False) as mount:
-                    app = validate_app(tools, mount, arguments.version, configuration["GITHUB_RUN_NUMBER"])
-                    sign_application(tools, app, credentials, configuration["APPLE_TEAM_ID"])
-                    if layout_contents(mount) != layout:
-                        raise ReleaseError("Signing modified the DMG layout.")
-                compress_image(tools, writable, final_image)
-                sign(tools, final_image, credentials, app=False)
-                verify_developer_id(tools, final_image, configuration["APPLE_TEAM_ID"], app=False)
-                submission = notarize(tools, final_image, credentials, configuration)
-                verify_developer_id(tools, final_image, configuration["APPLE_TEAM_ID"], app=False)
-                tools.run(["/usr/bin/hdiutil", "verify", str(final_image)], "Verify notarized image integrity")
-                with mounted_image(tools, final_image, scratch / "final-mount", readonly=True) as mount:
-                    app = validate_app(tools, mount, arguments.version, configuration["GITHUB_RUN_NUMBER"])
-                    verify_developer_id(tools, app, configuration["APPLE_TEAM_ID"], app=True)
-                    verify_developer_id(tools, app / "Contents" / "Applications" / f"{RENDERER_NAME}.app",
-                                        configuration["APPLE_TEAM_ID"], app=True, identifier=RENDERER_IDENTIFIER)
-                    verify_developer_id(tools, app / "Contents" / "PlugIns" / f"{PLUGIN_NAME}.devicekitplugin",
-                                        configuration["APPLE_TEAM_ID"], app=True, identifier=PLUGIN_IDENTIFIER)
-                    if layout_contents(mount) != layout:
-                        raise ReleaseError("The final image did not preserve the original DMG layout.")
-                    tools.run([
-                        "/usr/sbin/spctl", "--assess", "--verbose=2", "--type", "execute", str(app),
-                    ], "Assess notarized app with Gatekeeper")
+            with mounted_image(tools, writable, scratch / "signing-mount", readonly=False) as mount:
+                app = validate_app(tools, mount, arguments.version, configuration["GITHUB_RUN_NUMBER"])
+                shutil.rmtree(app)
+                tools.run(["/usr/bin/ditto", "-x", "-k", str(signed_app), str(mount)], "Install signed app")
+                app = validate_app(tools, mount, arguments.version, configuration["GITHUB_RUN_NUMBER"])
+                verify_application(tools, app, team)
+                if layout_contents(mount) != layout:
+                    raise ReleaseError("Signing modified the DMG layout.")
+            compressed = scratch / filename
+            compress_image(tools, writable, compressed)
+            # Stage the established DMG identifier for the manager to preserve.
+            tools.run(["/usr/bin/codesign", "--force", "--timestamp=none", "--sign", "-",
+                       "--identifier", f"{APP_IDENTIFIER}.dmg", str(compressed)], "Set disk image identifier")
+            certificate, submission = sign_product(tools, arguments.client, team, compressed, final_image)
+            if certificate != app_certificate:
+                raise ReleaseError("The app and disk image were signed with different Developer ID certificates.")
+            verify_developer_id(tools, final_image, team, app=False)
+            tools.run(["/usr/bin/xcrun", "stapler", "validate", str(final_image)], "Validate disk image ticket")
+            tools.run(["/usr/bin/hdiutil", "verify", str(final_image)], "Verify notarized image integrity")
+            with mounted_image(tools, final_image, scratch / "final-mount", readonly=True) as mount:
+                app = validate_app(tools, mount, arguments.version, configuration["GITHUB_RUN_NUMBER"])
+                verify_application(tools, app, team)
+                if layout_contents(mount) != layout:
+                    raise ReleaseError("The final image did not preserve the original DMG layout.")
                 tools.run([
-                    "/usr/sbin/spctl", "--assess", "--verbose=2", "--type", "open",
-                    "--context", "context:primary-signature", str(final_image),
-                ], "Assess notarized image with Gatekeeper")
-                certificate = credentials.certificate_sha1
+                    "/usr/sbin/spctl", "--assess", "--verbose=2", "--type", "execute", str(app),
+                ], "Assess notarized app with Gatekeeper")
+            tools.run([
+                "/usr/sbin/spctl", "--assess", "--verbose=2", "--type", "open",
+                "--context", "context:primary-signature", str(final_image),
+            ], "Assess notarized image with Gatekeeper")
         information = {
             "version": arguments.version, "source_sha": arguments.source_sha,
             "repository": configuration["GITHUB_REPOSITORY"], "run_id": configuration["GITHUB_RUN_ID"],
@@ -602,6 +431,7 @@ def main() -> int:
         print("Release signing requires Python 3.10 or newer.", file=sys.stderr)
         return 1
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--client", required=True, type=Path)
     parser.add_argument("--input-dmg", required=True, type=Path)
     parser.add_argument("--input-sha256", required=True)
     parser.add_argument("--output-directory", required=True, type=Path)
