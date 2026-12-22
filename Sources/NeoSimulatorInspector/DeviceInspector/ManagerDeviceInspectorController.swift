@@ -54,6 +54,7 @@ final class ManagerDeviceInspectorController: NSViewController, NSTableViewDataS
     private let listScroll = NSScrollView()
     private let detail = ManagerInspectorPropertiesController()
     private let infoVisibility = DeviceInfoVisibility()
+    var selectedFileURL: (NSSavePanel) -> URL? = { $0.url }
     var onPairingMenu: ((SimulatorHostDevice) -> NSMenu)?
     var onDeviceMenu: ((SimulatorHostDevice) -> NSMenu)?
     private lazy var information = DeviceInformationModel(
@@ -632,7 +633,7 @@ final class ManagerDeviceInspectorController: NSViewController, NSTableViewDataS
         panel.canCreateDirectories = true
         panel.isExtensionHidden = false
         panel.beginSheetModal(for: window) { [weak self] response in
-            guard response == .OK, let url = panel.url, let self else { return }
+            guard response == .OK, let self, let url = self.selectedFileURL(panel) else { return }
             // The selection can move while a sheet waits; the change stays on the device it asked about.
             self.model.performInspectorChange(on: device, affecting: []) { _ = try await $0.downloadReport(report, to: url, replacingExistingFile: true) }
         }
@@ -747,7 +748,7 @@ final class ManagerDeviceInspectorController: NSViewController, NSTableViewDataS
             ? SimulatorFileImport.applicationTypes
             : [UTType(filenameExtension: content == .configuration ? "mobileconfig" : "mobileprovision") ?? .data]
         panel.beginSheetModal(for: window) { [weak self] response in
-            guard response == .OK, let url = panel.url, let self else { return }
+            guard response == .OK, let self, let url = self.selectedFileURL(panel) else { return }
             self.model.performInspectorChange(on: device, affecting: content.group) { inspector in
                 if installsApplication { try await inspector.installApplication(at: url) }
                 else { try await inspector.installProfile(at: url, kind: content.profileKind) }
@@ -802,7 +803,7 @@ final class ManagerDeviceInspectorController: NSViewController, NSTableViewDataS
         panel.isExtensionHidden = false
         if let type = UTType(filenameExtension: "xcappdata") { panel.allowedContentTypes = [type] }
         panel.beginSheetModal(for: window) { [weak self] response in
-            guard response == .OK, let url = panel.url, let self else { return }
+            guard response == .OK, let self, let url = self.selectedFileURL(panel) else { return }
             self.model.performInspectorChange(on: device, affecting: []) {
                 try await $0.downloadApplicationData(bundleIdentifier: app.bundleIdentifier, to: url, replacingExistingFile: true)
             }
@@ -817,7 +818,7 @@ final class ManagerDeviceInspectorController: NSViewController, NSTableViewDataS
         panel.allowsMultipleSelection = false
         panel.treatsFilePackagesAsDirectories = false
         panel.beginSheetModal(for: window) { [weak self] response in
-            guard response == .OK, let url = panel.url, let self else { return }
+            guard response == .OK, let self, let url = self.selectedFileURL(panel) else { return }
             let alert = NSAlert()
             alert.alertStyle = .warning
             alert.messageText = "Replace \(app.name)’s data on \(device.name)?"
