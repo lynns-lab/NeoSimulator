@@ -22,7 +22,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: publish-release-${{ inputs.version }}
+  group: ${{ inputs.verify_only && 'verify-signing' || format('publish-release-{0}', inputs.version) }}
   cancel-in-progress: false
 
 jobs:
@@ -71,12 +71,15 @@ jobs:
     name: Release Checks
     needs: validate
     uses: ./.github/workflows/ci.yml
+    with:
+      concurrency_group: ${{ inputs.verify_only && 'verify-signing-ci' || '' }}
 
   build:
     name: Build Release Input
     needs: validate
     uses: ./.github/workflows/release-build.yml
     with:
+      verify_only: ${{ inputs.verify_only }}
       version: ${{ inputs.version }}
 
   sign:
