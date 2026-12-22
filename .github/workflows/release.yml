@@ -1,10 +1,15 @@
 name: Publish Release
+run-name: ${{ inputs.verify_only && 'Verify signing for' || 'Publish' }} ${{ inputs.version }}
 
 on:
   workflow_dispatch:
     inputs:
+      verify_only:
+        description: Sign and verify the DMG without creating a tag, changing a draft or publishing
+        type: boolean
+        default: false
       version:
-        description: Existing draft release tag to publish after CI succeeds, for example v1.2.3
+        description: Draft tag to publish or a version label for a signing check
         required: true
         type: string
       prerelease:
@@ -17,20 +22,21 @@ permissions:
   contents: read
 
 concurrency:
-  group: publish-release-${{ inputs.version }}
+  group: ${{ inputs.verify_only && 'verify-signing' || format('publish-release-{0}', inputs.version) }}
   cancel-in-progress: false
 
 jobs:
   validate:
-    name: Validate and Pin Draft Release
+    name: Validate Release Source
+    if: >-
+      github.repository_id == '1349004440' && github.repository_owner_id == '350999201' &&
+      github.ref == 'refs/heads/main'
     permissions:
       contents: write
     outputs:
       release-id: ${{ steps.draft.outputs.release-id }}
       prerelease: ${{ steps.draft.outputs.prerelease }}
-    runs-on: >-
-      ${{ github.repository_id == '1349004440' && github.repository_owner_id == '350999201' &&
-          'xcode-runnerkit-public' || 'ubuntu-24.04' }}
+    runs-on: xcode-runnerkit-public
     timeout-minutes: 5
     steps:
       - name: Check out release scripts
@@ -49,6 +55,7 @@ jobs:
           echo "$RUNNER_TEMP/gh_2.108.0_macOS_arm64/bin" >> "$GITHUB_PATH"
 
       - name: Validate main ref and pin the approved draft
+        if: ${{ !inputs.verify_only }}
         id: draft
         env:
           GH_TOKEN: ${{ github.token }}
@@ -64,34 +71,41 @@ jobs:
     name: Release Checks
     needs: validate
     uses: ./.github/workflows/ci.yml
+    with:
+      concurrency_group: ${{ inputs.verify_only && 'verify-signing-ci' || '' }}
 
   build:
     name: Build Release Input
     needs: validate
     uses: ./.github/workflows/release-build.yml
     with:
+      verify_only: ${{ inputs.verify_only }}
       version: ${{ inputs.version }}
 
   sign:
     name: Sign and Notarize DMG
     needs: [checks, build]
-    runs-on: macos-26
-    timeout-minutes: 50
+    runs-on: xcode-runnerkit-public
+    permissions:
+      contents: read
+      id-token: write
+    timeout-minutes: 80
     environment: release-signing
     outputs:
       artifact-id: ${{ steps.artifact.outputs.artifact-id }}
       dmg-sha256: ${{ steps.sign.outputs.dmg-sha256 }}
       dmg-filename: ${{ steps.sign.outputs.dmg-filename }}
     steps:
+      - name: Authorize Apple ticket validation
+        run: xcode-runner host vm authorize-release --signing
+
       - name: Check out trusted signing scripts
         uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
         with:
           persist-credentials: false
 
-      - name: Set up Python for release tools
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: '3.13'
+      - name: Install pinned Python in the VM
+        run: bash scripts/install-ci-python.sh
 
       - name: Download this run's validated DMG
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
@@ -100,28 +114,47 @@ jobs:
           path: ${{ runner.temp }}/release-input
           digest-mismatch: error
 
-      - name: Sign and notarize with an ephemeral keychain
+      - name: Fetch the pinned XcodeHomeCloud signing client
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSL --retry 3 -o sign-release.swift \
+            https://raw.githubusercontent.com/lynns-lab/XcodeHomeCloud/d10718ead9b8073b0c1adf0d478a6a8eca32405f/Scripts/sign-release.swift
+          echo '58a7e29eb5b8989dd4ef39f6192b9f91004b29bb3a83f5c2340b540b162ce837  sign-release.swift' | shasum -a 256 --check
+
+      - name: Sign and notarize the app and DMG on the XcodeHomeCloud manager
         id: sign
         env:
           RELEASE_VERSION: ${{ inputs.version }}
           INPUT_FILENAME: ${{ needs.build.outputs.dmg-filename }}
           INPUT_SHA256: ${{ needs.build.outputs.dmg-sha256 }}
-          DEVELOPER_ID_P12_BASE64: ${{ secrets.DEVELOPER_ID_P12_BASE64 }}
-          DEVELOPER_ID_P12_PASSWORD: ${{ secrets.DEVELOPER_ID_P12_PASSWORD }}
-          NOTARY_API_PRIVATE_KEY: ${{ secrets.NOTARY_API_PRIVATE_KEY }}
           APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
-          NOTARY_API_KEY_ID: ${{ vars.NOTARY_API_KEY_ID }}
-          NOTARY_API_ISSUER_ID: ${{ vars.NOTARY_API_ISSUER_ID }}
           RELEASE_DIAGNOSTICS_DIRECTORY: ${{ runner.temp }}/notary-diagnostics
         run: |
           python3 scripts/sign_release.py \
+            --client "$RUNNER_TEMP/sign-release.swift" \
             --input-dmg "$RUNNER_TEMP/release-input/$INPUT_FILENAME" \
             --input-sha256 "$INPUT_SHA256" \
             --output-directory "$RUNNER_TEMP/signed-release" \
             --version "$RELEASE_VERSION" \
             --source-sha "$GITHUB_SHA"
 
+      - name: Verify the signed files without publishing
+        if: inputs.verify_only
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+          DMG_SHA256: ${{ steps.sign.outputs.dmg-sha256 }}
+        run: |
+          python3 - <<'PYTHON'
+          import os
+          from pathlib import Path
+          from scripts.prepare_release import validate_artifacts
+
+          validate_artifacts(Path(os.environ["RUNNER_TEMP"]) / "signed-release", os.environ["RELEASE_VERSION"],
+                             os.environ["GITHUB_SHA"], os.environ["GITHUB_REPOSITORY"], os.environ["DMG_SHA256"])
+          PYTHON
+
       - name: Upload signed release artifacts
+        if: ${{ !inputs.verify_only }}
         id: artifact
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
@@ -131,18 +164,19 @@ jobs:
           compression-level: 0
           retention-days: 7
 
-      - name: Upload notarization diagnostics
+      - name: Upload signing receipts
         if: ${{ always() && steps.sign.outcome != 'skipped' }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: NeoSimulator-notary-${{ github.sha }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/notary-diagnostics/
           if-no-files-found: ignore
-          retention-days: 7
+          retention-days: ${{ inputs.verify_only && 1 || 7 }}
 
   publish:
     name: Upload Assets and Publish Release
     needs: [validate, sign]
+    if: ${{ !inputs.verify_only }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:

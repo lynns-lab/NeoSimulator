@@ -19,7 +19,6 @@ import IOSurface
 @testable import NeoSimulatorSidebar
 
 extension ManagerModelTests {
-    // `install:` reaches the same call the same way, but its open panel has no URL until a person picks a file.
     @Test(arguments: [
         ("remove:", DeviceInspectorModel.Page.info, DeviceInspectorModel.Content.applications, ["device", "uninstall", "app", "fixture.app"]),
         ("remove:", .info, .configuration, ["device", "profile", "remove", "fixture.configuration"]),
@@ -33,12 +32,17 @@ extension ManagerModelTests {
             action: change.action, page: change.page, content: change.content)
         var events = source.events.makeAsyncIterator()
         let directory = URL.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
-        try FileManager.default.createDirectory(at: directory.appending(path: "Chosen"), withIntermediateDirectories: true)
+        let selection = directory.appending(path: "Chosen")
+        try FileManager.default.createDirectory(at: sheet is NSOpenPanel ? selection : directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
         await source.holdInspectorReads()
+        var selectedPanel: NSSavePanel?
         if let panel = sheet as? NSSavePanel {
-            panel.directoryURL = directory
-            panel.nameFieldStringValue = "Chosen"
+            // AppKit ignores directory changes after presentation. Supply only the user's selection.
+            controller.selectedFileURL = { presented in
+                selectedPanel = presented
+                return selection
+            }
             window.endSheet(panel, returnCode: .OK)
         } else { window.endSheet(sheet, returnCode: .alertFirstButtonReturn) }
         if change.action == "importData:" {
@@ -47,6 +51,7 @@ extension ManagerModelTests {
         }
         try await wait(timeout: .seconds(5)) { !manager.managingDeviceIDs.isEmpty }
         try #require(manager.managingDeviceIDs == [first.id])
+        #expect(selectedPanel === (sheet as? NSSavePanel))
         #expect(await events.next() == .inspect(first.id))
         let command = try #require(await source.inspectorCommands.last).arguments
         #expect(command.starts(with: change.command))
