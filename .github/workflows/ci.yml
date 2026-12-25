@@ -28,40 +28,6 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  package:
-    name: NeoSimulatorAppTests (Xcode 27.3)
-    runs-on: >-
-      ${{ github.repository_id == '1349004440' && github.repository_owner_id == '350999201' &&
-          'xcode-runnerkit-public' || 'xcode-27' }}
-    timeout-minutes: 20
-    env:
-      DEVELOPER_DIR: ${{ github.repository_id == '1349004440' && github.repository_owner_id == '350999201' && '/Applications/Xcode.app/Contents/Developer' || '/Applications/Xcode_27.3.app/Contents/Developer' }}
-      NEOSIMULATOR_DERIVED_DATA_PATH: ${{ github.workspace }}/.build/ci
-    steps:
-      - name: Checkout
-        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
-
-      - name: Select hosted Xcode
-        if: runner.environment != 'self-hosted'
-        run: sudo xcode-select --switch "$DEVELOPER_DIR"
-
-      - name: Verify selected Xcode
-        run: xcodebuild -version | grep -Fx 'Xcode 27.3'
-
-      - name: Show Xcode toolchain
-        run: |
-          xcode-select -p
-          xcodebuild -version
-          swift --version
-
-      - name: Test package
-        run: |
-          xcodebuild test -workspace NeoSimulator.xcworkspace -scheme NeoSimulatorKit \
-            -destination 'platform=macOS,arch=arm64' \
-            -only-testing:NeoSimulatorAppTests \
-            -enableCodeCoverage NO \
-            -derivedDataPath "$NEOSIMULATOR_DERIVED_DATA_PATH"
-
   macos:
     name: macOS tests and builds (Xcode 27.3)
     runs-on: >-
@@ -74,6 +40,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+        with:
+          persist-credentials: false
 
       - name: Select hosted Xcode
         if: runner.environment != 'self-hosted'
@@ -83,11 +51,12 @@ jobs:
         id: toolchain
         run: xcodebuild -version | grep -Fx 'Xcode 27.3'
 
-      - name: Test host support
+      - name: Test the app and host support
         if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
         run: |
           xcodebuild test -workspace NeoSimulator.xcworkspace -scheme NeoSimulatorKit \
             -destination 'platform=macOS,arch=arm64' \
+            -only-testing:NeoSimulatorAppTests \
             -only-testing:NeoSimulatorHostSupportTests \
             -enableCodeCoverage NO \
             -derivedDataPath "$NEOSIMULATOR_DERIVED_DATA_PATH"
