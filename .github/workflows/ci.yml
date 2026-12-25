@@ -51,15 +51,34 @@ jobs:
         id: toolchain
         run: xcodebuild -version | grep -Fx 'Xcode 27.3'
 
-      - name: Test the app and host support
+      - name: Build test products
+        id: build-tests
         if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
         run: |
-          xcodebuild test -workspace NeoSimulator.xcworkspace -scheme NeoSimulatorKit \
+          xcodebuild build-for-testing -workspace NeoSimulator.xcworkspace -scheme NeoSimulatorKit \
             -destination 'platform=macOS,arch=arm64' \
-            -only-testing:NeoSimulatorAppTests \
-            -only-testing:NeoSimulatorHostSupportTests \
             -enableCodeCoverage NO \
             -derivedDataPath "$NEOSIMULATOR_DERIVED_DATA_PATH"
+
+      - name: Test the app and host support
+        if: ${{ !cancelled() && steps.build-tests.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          test_processes=()
+          for target in NeoSimulatorAppTests NeoSimulatorHostSupportTests; do
+            xcodebuild test-without-building -workspace NeoSimulator.xcworkspace -scheme NeoSimulatorKit \
+              -destination 'platform=macOS,arch=arm64' \
+              -only-testing:"$target" -parallel-testing-enabled NO \
+              -enableCodeCoverage NO \
+              -derivedDataPath "$NEOSIMULATOR_DERIVED_DATA_PATH" \
+              -resultBundlePath "$RUNNER_TEMP/$target.xcresult" &
+            test_processes+=("$!")
+          done
+          result=0
+          for process in "${test_processes[@]}"; do
+            if ! wait "$process"; then result=1; fi
+          done
+          exit "$result"
 
       - name: Check module graph
         if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
