@@ -36,6 +36,13 @@ package final class KeyboardCapture {
         self.releaseModifiers = releaseModifiers
         self.waitForEscapeHold = waitForEscapeHold
         self.initialModifierFlags = initialModifierFlags
+    }
+
+    package func start() throws {
+        guard !isCapturing else { return }
+        guard isEligible() else { throw SimulatorError.operation("Focus the device screen before capturing its keyboard.") }
+        try tap.start { [weak self] type, event in self?.receive(type, event) ?? false }
+        isCapturing = true
         observers.append(NotificationCenter.default.addObserver(forName: NSApplication.willResignActiveNotification,
             object: nil, queue: .main) { [weak self] _ in MainActor.assumeIsolated { _ = self?.stop() } })
         observers.append(NotificationCenter.default.addObserver(forName: NSWindow.didUpdateNotification,
@@ -45,13 +52,6 @@ package final class KeyboardCapture {
                     self.stop()
                 }
             })
-    }
-
-    package func start() throws {
-        guard !isCapturing else { return }
-        guard isEligible() else { throw SimulatorError.operation("Focus the device screen before capturing its keyboard.") }
-        try tap.start { [weak self] type, event in self?.receive(type, event) ?? false }
-        isCapturing = true
         // Focus may already have sent modifiers held before the tap started.
         let flags = initialModifierFlags()
         for (code, flag) in Self.modifierKeys where flags.contains(flag) {
@@ -67,6 +67,8 @@ package final class KeyboardCapture {
     package func stop() -> Bool {
         guard isCapturing else { return false }
         isCapturing = false
+        for observer in observers { NotificationCenter.default.removeObserver(observer) }
+        observers.removeAll()
         tap.stop()
         escapeHold?.cancel()
         escapeHold = nil
@@ -123,8 +125,5 @@ package final class KeyboardCapture {
         return true
     }
 
-    isolated deinit {
-        stop()
-        for observer in observers { NotificationCenter.default.removeObserver(observer) }
-    }
+    isolated deinit { stop() }
 }

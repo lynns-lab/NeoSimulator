@@ -129,6 +129,7 @@ extension SimulatorHostTests {
     }
 
     @Test func capturePassesHostEventsAfterFocusLossAndReportsTapFailure() throws {
+        _ = NSApplication.shared
         let tap = TestKeyboardEventTap()
         var eligible = true
         var received: [NSEvent] = []
@@ -155,6 +156,11 @@ extension SimulatorHostTests {
         try capture.start()
         NotificationCenter.default.post(name: NSApplication.willResignActiveNotification, object: NSApp)
         #expect(!capture.isCapturing && tap.stops == 3)
+
+        try capture.start()
+        eligible = false
+        NSWindow().update()
+        #expect(!capture.isCapturing && tap.stops == 4)
     }
 
     @Test(arguments: [kIOHIDAccessTypeUnknown, kIOHIDAccessTypeDenied, kIOHIDAccessTypeGranted])
