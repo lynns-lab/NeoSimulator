@@ -143,7 +143,24 @@ extension SimulatorHostTests {
             func descendants(_ view: NSView) -> [NSView] { view.subviews.flatMap { [$0] + descendants($0) } }
             #expect(descendants(controls).compactMap { $0 as? NSButton }.allSatisfy { !$0.isBordered })
         }
+        // The text shown while artwork loads can change the minimum width when Option reverses rotation.
+        let screenInvalidated = Mutex(false)
+        withObservationTracking {
+            controls.update(supports: { _ in true }, isEnabled: { _ in true }, recordingTitle: "Record Screen")
+        } onChange: { screenInvalidated.withLock { $0 = true } }
         let originalSize = controls.fittingSize
+        var reportedSize: NSSize?
+        controls.onLayoutChange = { [weak controls] in reportedSize = controls?.fittingSize }
+        let alternate = NSEvent.modifierFlags.symmetricDifference(.option).union(.shift)
+        DisplayKeyboardInput.sendModifiers(alternate)
+        #expect(controls.fittingSize != originalSize && reportedSize == controls.fittingSize)
+        #expect(!screenInvalidated.withLock { $0 })
+        // The keyboard can send a modifier change without changing the held keys. Refresh follows the held keys.
+        controls.update(supports: { _ in true }, isEnabled: { _ in true }, recordingTitle: "Record Screen")
+        #expect(controls.fittingSize == originalSize && reportedSize == originalSize)
+        controls.onLayoutChange = nil
+        DisplayKeyboardInput.sendModifiers(NSEvent.modifierFlags)
+
         controls.update(supports: { _ in true }, isEnabled: { _ in true }, recordingTitle: "Stop Recording",
                         recordingStartDate: Date.now.addingTimeInterval(-10))
         accessory.refresh()
