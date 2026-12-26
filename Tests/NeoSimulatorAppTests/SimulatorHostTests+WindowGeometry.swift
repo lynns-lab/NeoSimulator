@@ -500,9 +500,11 @@ extension SimulatorHostTests {
         return window
     }
 
-    @Test(arguments: [(false, false), (true, false), (false, true)])
-    func aSimulatorKeepsTheFrameOfAMovedPreview(native: Bool, busy: Bool) async throws {
+    @Test(arguments: ["native", "legacy", "deferred", "rotate-before-retry"])
+    func aSimulatorKeepsTheFrameOfAMovedPreview(_ mode: String) async throws {
         _ = NSApplication.shared
+        let native = mode == "native"
+        let busy = mode == "deferred" || mode == "rotate-before-retry"
         let devicectl = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try """
             #!/bin/sh
@@ -528,8 +530,11 @@ extension SimulatorHostTests {
         #expect(window.frame == frame)
         try await wait { !controller.session.isBusy && (busy || controller.session.orientation == .portrait) }
         #expect(window.frame == frame)
-        controller.showCompactWindow()
-        #expect(window.frame == frame)
+        if mode != "rotate-before-retry" {
+            controller.showCompactWindow()
+            try await wait { !controller.session.isBusy && controller.session.orientation == .portrait }
+            #expect(window.frame == frame)
+        }
 
         if !native {
             let scale = display.renderScale

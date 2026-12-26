@@ -20,7 +20,7 @@ package final class DeviceWindowController: NSWindowController, DevicePresentati
     private var closed = false
     /// Suppresses geometry saving from restart until the next device connection.
     private var isRestarting = false
-    private enum OrientationRead { case notStarted, pending, finished }
+    private enum OrientationRead { case notStarted, waitingForStartup, reading, finished }
     private var orientationRead = OrientationRead.notStarted
     /// Waits for the guest to start before the orientation is read, holding none of the session's operations.
     private var orientationStartup: Task<Void, Never>?
@@ -508,6 +508,8 @@ package final class DeviceWindowController: NSWindowController, DevicePresentati
         display.onPropertiesChange = { [weak self] in self?.displayPropertiesChanged() }
         session.onDisplayRotation = { [weak self, weak session] angle, update in
             guard let self, let session, self.session === session else { update(); return }
+            // A rotation before the initial read starts supersedes the preview's placement.
+            if self.orientationRead != .reading { self.finishPreview() }
             let previous = self.content.rotationSnapshot
             let rotation = angle - session.displayAngle
             let untouched = self.initialPlacement.map { self.window?.frame == $0.frame } ?? false
@@ -603,6 +605,7 @@ package final class DeviceWindowController: NSWindowController, DevicePresentati
 
     private func appDisplayChanged() {
         guard !closed else { return }
+        finishPreview()
         let restoreInputFocus = (presentationWindow?.firstResponder as? NSView)?.isDescendant(of: content.display) == true
         content.setDisplay(display.view, usesNativeCanvas: display.usesNativeCanvas)
         content.scrollsDisplay = session.isResizingApp
@@ -767,11 +770,8 @@ package final class DeviceWindowController: NSWindowController, DevicePresentati
         // A reading in progress keeps the placement for its result.
         guard orientationRead == .notStarted else { return }
         let session = self.session
-        guard session.canPerformToolOperation else {
-            finishPreview()
-            return
-        }
-        orientationRead = .pending
+        guard session.canPerformToolOperation else { return }
+        orientationRead = .waitingForStartup
         // The guest's own service answers, so the read waits for the guest to start. The wait is no operation of the
         // session's, so the device can still be restarted or shut down while its boot lasts.
         orientationStartup = Task { [weak self] in
@@ -791,9 +791,9 @@ package final class DeviceWindowController: NSWindowController, DevicePresentati
         // Another operation that began during the wait leaves the read to the next activation.
         guard session.canPerformToolOperation else {
             orientationRead = .notStarted
-            finishPreview()
             return
         }
+        orientationRead = .reading
         session.run({ [weak self] in
             guard let self, self.session === session else { return }
             defer {
