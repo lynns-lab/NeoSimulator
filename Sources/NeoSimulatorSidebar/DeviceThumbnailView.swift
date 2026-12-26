@@ -13,6 +13,7 @@ final class DeviceThumbnailView: NSView {
     private var rotation: CGFloat = 0
     private var displayedFrame: DeviceThumbnailFrame?
     private var displayedImage: CGImage?
+    var hasContent: Bool { displayedFrame != nil || displayedImage != nil }
 
     override init(frame: NSRect) {
         super.init(frame: frame)

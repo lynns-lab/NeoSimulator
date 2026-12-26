@@ -3,6 +3,31 @@ import NeoSimulatorDeviceScreens
 import NeoSimulatorPresentationAdapters
 import SwiftUI
 
+struct SidebarDeviceRow: View {
+    let row: DeviceSidebarModel.Row
+    let artwork: DeviceArtworkModel
+    let name: String
+    let subtitle: String
+    let version: String
+    var isEmphasized: Bool
+    var showsThumbnail = false
+
+    var body: some View {
+        HStack(spacing: 9) {
+            SidebarDeviceArtwork(model: artwork, isActive: row.isActive, isEmphasized: isEmphasized, showsSymbol: !showsThumbnail)
+            SidebarDeviceLabels(name: name, subtitle: subtitle)
+            HStack(spacing: 6) {
+                if row.showsProgress { ProgressView().controlSize(.small) }
+                Text(version)
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+            }
+            .fixedSize()
+        }
+        .transaction(value: row.id) { $0.disablesAnimations = true }
+    }
+}
+
 struct SidebarDeviceArtwork: View {
     let model: DeviceArtworkModel
     let isActive: Bool

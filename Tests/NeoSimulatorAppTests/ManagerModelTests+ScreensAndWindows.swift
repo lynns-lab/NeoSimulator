@@ -270,7 +270,7 @@ extension ManagerModelTests {
             content.layoutSubtreeIfNeeded()
             return rows().compactMapValues { row in
                 outline.view(atColumn: 0, row: row, makeIfNecessary: false)?.subviews
-                    .compactMap { $0 as? NSHostingView<SidebarDeviceArtwork> }.first?.rootView.isActive
+                    .compactMap { $0 as? NSHostingView<SidebarDeviceRow> }.first?.rootView.row.isActive
             }
         }
         func update(_ change: () -> Void, until expected: [String]) async throws {
@@ -299,6 +299,33 @@ extension ManagerModelTests {
                          until: ["Alpha", "Mike", "Zulu", "Echo"])
         #expect(artwork() == ["Alpha": true, "Mike": true, "Zulu": false, "Echo": false])
         #expect(model.backgroundIssue?.contains("Active devices are unavailable") == true)
+    }
+
+    @Test func aReusedSidebarCellShowsOnlyTheNewDeviceInTheSameHost() throws {
+        _ = NSApplication.shared
+        let first = simulator(name: "Phone", state: .booted)
+        let second = InventoryDevice.remote(CoreDeviceInventoryRecord(identifier: "B", reality: "physical", reportedName: "Tablet"))
+        let cache = DeviceArtworkCache()
+        let cell = SimulatorSidebarCellView(frame: NSRect(x: 0, y: 0, width: 230, height: 44))
+        let phone = DeviceSidebarModel.Row(id: first.id)
+        phone.showsProgress = true
+        cell.configure(with: phone, device: first, artwork: cache.artwork(modelIdentifier: nil, family: "iPhone", xcodeURL: nil))
+        let host = try #require(cell.subviews.compactMap { $0 as? NSHostingView<SidebarDeviceRow> }.first)
+        let surface = try #require(IOSurface(properties: [.width: 128, .height: 256, .bytesPerElement: 4,
+                                                          .pixelFormat: 0x42475241]))
+        cell.setThumbnail(DeviceThumbnailFrame(surface: surface), image: nil)
+        #expect(host.rootView.showsThumbnail && host.rootView.row.showsProgress)
+        #expect(host.rootView.subtitle == "Simulator")
+
+        let tablet = DeviceSidebarModel.Row(id: second.id)
+        cell.configure(with: tablet, device: second, artwork: cache.artwork(modelIdentifier: nil, family: "iPad", xcodeURL: nil))
+        cell.backgroundStyle = .emphasized
+        cell.layoutSubtreeIfNeeded()
+        #expect(cell.subviews.compactMap { $0 as? NSHostingView<SidebarDeviceRow> } == [host])
+        #expect(host.rootView.row === tablet && host.rootView.name == second.name)
+        #expect(!host.rootView.showsThumbnail && !host.rootView.row.showsProgress)
+        #expect(host.rootView.isEmphasized && host.rootView.subtitle.isEmpty)
+        #expect(cell.accessibilityLabel()?.contains(second.name) == true)
     }
 
     @Test func sidebarOptionsRestoreAndUseNativeFallbacks() throws {

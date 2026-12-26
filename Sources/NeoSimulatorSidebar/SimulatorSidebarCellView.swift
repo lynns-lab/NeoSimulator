@@ -1,117 +1,81 @@
-import NeoSimulatorKit
-import NeoSimulatorHostSupport
 import AppKit
-import SwiftUI
-import NeoSimulatorPresentationAdapters
 import NeoSimulatorDeviceScreens
+import NeoSimulatorHostSupport
+import NeoSimulatorKit
+import NeoSimulatorPresentationAdapters
+import SwiftUI
 
 @MainActor
 final class SimulatorSidebarCellView: NSTableCellView {
-    private let labels = NSHostingView(rootView: SidebarDeviceLabels(name: "", subtitle: ""))
-    let version = NSTextField(labelWithString: "")
-    let progress = NSProgressIndicator()
-    private var artworkHost: NSHostingView<SidebarDeviceArtwork>?
+    private var hostingView: NSHostingView<SidebarDeviceRow>?
+    // Live IOSurface frames update independently of the SwiftUI row.
     private let thumbnail = DeviceThumbnailView()
-    private var showsThumbnail = false
+
+    func configure(with row: DeviceSidebarModel.Row, device: InventoryDevice, artwork: DeviceArtworkModel) {
+        if let hostingView, hostingView.rootView.row !== row, thumbnail.hasContent {
+            setThumbnail(nil, image: nil, animated: false)
+        }
+        let content = SidebarDeviceRow(row: row, artwork: artwork, name: device.name,
+            subtitle: device.kind == .simulator ? "Simulator" : (device.modelName ?? ""),
+            version: device.versionTitle, isEmphasized: backgroundStyle == .emphasized, showsThumbnail: thumbnail.hasContent)
+        if let hostingView {
+            hostingView.rootView = content
+        } else {
+            let host = NSHostingView(rootView: content)
+            // The outline owns the row height and column width.
+            host.sizingOptions = []
+            host.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(host, positioned: .below, relativeTo: thumbnail)
+            NSLayoutConstraint.activate([
+                host.topAnchor.constraint(equalTo: topAnchor),
+                host.leadingAnchor.constraint(equalTo: leadingAnchor),
+                host.trailingAnchor.constraint(equalTo: trailingAnchor),
+                host.bottomAnchor.constraint(equalTo: bottomAnchor),
+            ])
+            hostingView = host
+        }
+        setAccessibilityLabel("\(device.name), \(device.operatingSystem ?? device.kindTitle), \(DeviceBrowserPresentation.isAvailable(device) ? "Available" : "Unavailable")")
+    }
 
     func setThumbnail(_ frame: DeviceThumbnailFrame?, image: CGImage?, animated: Bool = true) {
+        let wasShown = thumbnail.hasContent
         thumbnail.setFrame(frame, image: image, animated: animated)
-        let shown = frame != nil || image != nil
+        let shown = thumbnail.hasContent
         if !animated {
             thumbnail.layer?.removeAllAnimations()
-            showsThumbnail = shown
             thumbnail.alphaValue = shown ? 1 : 0
-            updateArtworkSymbol(animated: false)
+            if wasShown != shown { hostingView?.rootView.showsThumbnail = shown }
             return
         }
-        guard shown != showsThumbnail else { return }
-        showsThumbnail = shown
-        thumbnail.isHidden = false
-        updateArtworkSymbol(animated: true)
+        guard shown != wasShown else { return }
+        let duration = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0.0 : 0.2
+        withAnimation(.easeInOut(duration: duration)) { hostingView?.rootView.showsThumbnail = shown }
         NSAnimationContext.runAnimationGroup { context in
-            context.duration = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0 : 0.2
+            context.duration = duration
             context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
             thumbnail.animator().alphaValue = shown ? 1 : 0
         }
     }
 
-    private func updateArtworkSymbol(animated: Bool) {
-        guard let artworkHost else { return }
-        var content = artworkHost.rootView
-        content.showsSymbol = !showsThumbnail
-        let duration = animated && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0.2 : 0
-        withAnimation(.easeInOut(duration: duration)) { artworkHost.rootView = content }
-    }
-
-    func setLabels(name: String, subtitle: String) {
-        labels.rootView = SidebarDeviceLabels(name: name, subtitle: subtitle)
-    }
-
-    func setArtwork(_ model: DeviceArtworkModel, isActive: Bool) {
-        let content = SidebarDeviceArtwork(model: model, isActive: isActive, isEmphasized: backgroundStyle == .emphasized,
-                                           showsSymbol: !showsThumbnail)
-        if let artworkHost { artworkHost.rootView = content }
-        else {
-            let host = NSHostingView(rootView: content)
-            host.translatesAutoresizingMaskIntoConstraints = false
-            host.setAccessibilityHidden(true)
-            addSubview(host, positioned: .below, relativeTo: thumbnail)
-            NSLayoutConstraint.activate([
-                host.leadingAnchor.constraint(equalTo: leadingAnchor),
-                host.centerYAnchor.constraint(equalTo: centerYAnchor),
-                host.widthAnchor.constraint(equalToConstant: 32),
-                host.heightAnchor.constraint(equalToConstant: 32),
-            ])
-            artworkHost = host
-        }
-    }
-
     override var backgroundStyle: NSView.BackgroundStyle {
         didSet {
-            guard let artworkHost else { return }
-            let previous = artworkHost.rootView
-            artworkHost.rootView = SidebarDeviceArtwork(model: previous.model, isActive: previous.isActive,
-                                                        isEmphasized: backgroundStyle == .emphasized, showsSymbol: !showsThumbnail)
+            guard let hostingView, oldValue != backgroundStyle else { return }
+            hostingView.rootView.isEmphasized = backgroundStyle == .emphasized
         }
     }
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
-        version.font = .systemFont(ofSize: 12)
-        version.textColor = .secondaryLabelColor
-        version.alignment = .right
-        version.translatesAutoresizingMaskIntoConstraints = false
-        version.setContentCompressionResistancePriority(.required, for: .horizontal)
-        version.setContentHuggingPriority(.required, for: .horizontal)
-        progress.style = .spinning
-        progress.controlSize = .small
-        progress.isDisplayedWhenStopped = false
-        progress.isHidden = true
-        let trailing = NSStackView(views: [progress, version])
-        trailing.distribution = .fill
-        trailing.spacing = 6
-        trailing.translatesAutoresizingMaskIntoConstraints = false
-        labels.translatesAutoresizingMaskIntoConstraints = false
         thumbnail.translatesAutoresizingMaskIntoConstraints = false
-        thumbnail.isHidden = true
         thumbnail.alphaValue = 0
         addSubview(thumbnail)
-        addSubview(labels)
-        addSubview(trailing)
         NSLayoutConstraint.activate([
             thumbnail.leadingAnchor.constraint(equalTo: leadingAnchor),
             thumbnail.centerYAnchor.constraint(equalTo: centerYAnchor),
             thumbnail.widthAnchor.constraint(equalToConstant: 32),
             thumbnail.heightAnchor.constraint(equalToConstant: 32),
-            labels.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 41),
-            labels.trailingAnchor.constraint(equalTo: trailing.leadingAnchor, constant: -10),
-            labels.centerYAnchor.constraint(equalTo: centerYAnchor),
-            trailing.trailingAnchor.constraint(equalTo: trailingAnchor),
-            trailing.centerYAnchor.constraint(equalTo: centerYAnchor),
         ])
     }
 
     required init?(coder: NSCoder) { nil }
-
-
 }

@@ -59,6 +59,16 @@ package final class DeviceSidebarModel {
         case loading, empty, noMatches(String), failure(String)
     }
 
+    /// The outline retains this identity as devices move between groups.
+    @MainActor @Observable
+    final class Row: NSObject {
+        let id: DeviceInventoryID
+        var isActive = false
+        var showsProgress = false
+
+        init(id: DeviceInventoryID) { self.id = id }
+    }
+
     @MainActor @Observable
     final class Listing {
         let manager: SimulatorManagerModel
