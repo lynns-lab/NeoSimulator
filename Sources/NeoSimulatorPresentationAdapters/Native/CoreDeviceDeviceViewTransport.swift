@@ -142,7 +142,12 @@ package final class CoreDeviceDeviceViewTransport: RemoteScreenTransport {
             DeviceKitDisplayLayers.withdraw(device)
         }
         defer { unshownScreen.removeFromSuperview() }
-        try await capture.stop()
+        let deadline = ContinuousClock.now + HostPreferences.terminationLimit
+        var failure: (any Error)?
+        do { try await capture.stop() } catch { failure = error }
+        do { try await canvas.finishRendering(before: deadline) }
+        catch { failure = failure.map { RemoteDeviceScreenSession.combining($0, cleanup: error) } ?? error }
+        if let failure { throw failure }
     }
 }
 

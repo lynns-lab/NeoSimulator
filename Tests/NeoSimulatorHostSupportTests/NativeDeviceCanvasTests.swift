@@ -10,6 +10,40 @@ import XCTest
 
 @MainActor
 struct NativeDeviceCanvasTests {
+    @Test(arguments: [true, false])
+    func detachingTheCanvasWaitsForBothRenderers(releasingFirst: Bool) async throws {
+        _ = NSApplication.shared
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 300, height: 600), styleMask: [.borderless],
+                              backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let recorder = RecorderView()
+        let hosting = NativeCanvasHostingView(rootView: AnyView(Recorder(view: recorder)))
+        hosting.sizingOptions = []
+        hosting.isRenderingSurface = { $0 is FocusableView }
+
+        // The detached graph's renderer can still be loading when the window gets a new one.
+        var first: FocusableView? = FocusableView()
+        var second: FocusableView? = FocusableView()
+        autoreleasepool {
+            if let first { hosting.addSubview(first) }
+            window.contentView = hosting
+            first?.removeFromSuperview()
+            hosting.layoutSubtreeIfNeeded()
+            #expect(recorder.isDescendant(of: hosting))
+            if let second { recorder.addSubview(second) }
+            hosting.removeFromSuperview()
+            hosting.disconnect()
+            second?.removeFromSuperview()
+        }
+        #expect(!recorder.isDescendant(of: hosting))
+        if releasingFirst { first = nil } else { second = nil }
+        await #expect(throws: RemoteScreenError.self) { try await hosting.finishRendering(before: .now) }
+        first = nil
+        second = nil
+        try await hosting.finishRendering(before: .now - .seconds(1))
+    }
+
     @Test func projectedCanvasUsesDevicePointsAndExcludesTheEmptyRenderingSurface() async throws {
         _ = NSApplication.shared
         let surface = CALayer()

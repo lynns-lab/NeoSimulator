@@ -39,6 +39,7 @@ extension SimulatorHostTests {
         }
         let creations = Creations()
         let host = NativeCanvasHostingView(rootView: AnyView(Content(creations)))
+        host.isRenderingSurface = { $0 is InputView }
         let window = KeyPresentationWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 500),
                                            styleMask: .titled, backing: .buffered, defer: false)
         let other = KeyPresentationWindow(contentRect: window.frame, styleMask: .titled, backing: .buffered, defer: false)
@@ -53,13 +54,13 @@ extension SimulatorHostTests {
         window.contentView = NSView()
         window.contentView = host
         // The controller focuses input immediately on reattachment, before another layout pass.
-        let input = host.inputView { $0 is InputView }
+        let input = host.inputView
         #expect(input is InputView)
         #expect(window.makeFirstResponder(input) && window.firstResponder === input)
         #expect(creations.count > initial)
         let returned = creations.count
         other.contentView = host
-        let moved = host.inputView { $0 is InputView }
+        let moved = host.inputView
         #expect(moved !== input && moved is InputView)
         #expect(other.makeFirstResponder(moved) && other.firstResponder === moved)
         #expect(creations.count > returned)
