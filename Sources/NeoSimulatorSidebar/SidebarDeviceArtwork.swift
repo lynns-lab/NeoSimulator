@@ -11,19 +11,23 @@ struct SidebarDeviceRow: View {
     let version: String
     var isEmphasized: Bool
     var showsThumbnail = false
+    var secondaryColor: Color
 
     var body: some View {
+        let secondary = isEmphasized ? AnyShapeStyle(.secondary) : AnyShapeStyle(secondaryColor)
         HStack(spacing: 9) {
             SidebarDeviceArtwork(model: artwork, isActive: row.isActive, isEmphasized: isEmphasized, showsSymbol: !showsThumbnail)
-            SidebarDeviceLabels(name: name, subtitle: subtitle)
+            SidebarDeviceLabels(name: name, subtitle: subtitle, secondary: secondary)
             HStack(spacing: 6) {
                 if row.showsProgress { ProgressView().controlSize(.small) }
                 Text(version)
                     .font(.system(size: 12))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(secondary)
             }
             .fixedSize()
         }
+        .foregroundStyle(isEmphasized ? AnyShapeStyle(.primary) : AnyShapeStyle(Color(nsColor: .textColor)))
+        .environment(\.backgroundProminence, isEmphasized ? .increased : .standard)
         .transaction(value: row.id) { $0.disablesAnimations = true }
     }
 }
@@ -85,7 +89,6 @@ struct SidebarDeviceArtwork: View {
             }
         }
         .frame(width: 32, height: 32)
-        .environment(\.backgroundProminence, isEmphasized ? .increased : .standard)
         .accessibilityHidden(true)
     }
 }
@@ -93,6 +96,7 @@ struct SidebarDeviceArtwork: View {
 struct SidebarDeviceLabels: View {
     let name: String
     let subtitle: String
+    let secondary: AnyShapeStyle
 
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
@@ -102,7 +106,7 @@ struct SidebarDeviceLabels: View {
             if !subtitle.isEmpty {
                 Text(subtitle)
                     .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(secondary)
             }
         }
         .lineLimit(1)

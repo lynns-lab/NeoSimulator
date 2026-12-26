@@ -44,10 +44,14 @@ final class DeviceThumbnailStore {
     func frame(for identifier: DeviceInventoryID) -> DeviceThumbnailFrame? { entries[identifier]?.frame }
     func image(for identifier: DeviceInventoryID) -> CGImage? { entries[identifier]?.image }
 
-    func update(visible: [SimulatorHostDevice], booted: [SimulatorHostDevice]) {
-        let running = Dictionary(booted.map { (InventoryDevice.simulator($0).id, $0) }, uniquingKeysWith: { first, _ in first })
+    func update(visible: [DeviceInventoryID], inventory: [DeviceInventoryID: InventoryDevice]) {
+        func bootedDevice(_ identifier: DeviceInventoryID) -> SimulatorHostDevice? {
+            guard case .simulator(let device) = inventory[identifier], device.state == .booted else { return nil }
+            return device
+        }
+        let wanted = Set(visible)
         for (identifier, entry) in entries {
-            guard let current = running[identifier], current.lastBootDate == entry.device.lastBootDate,
+            guard let current = bootedDevice(identifier), current.lastBootDate == entry.device.lastBootDate,
                   current.ownerXcodeURL == entry.device.ownerXcodeURL,
                   current.catalogXcodeURL == entry.device.catalogXcodeURL else {
                 stop(entry, preservingFrame: false)
@@ -55,16 +59,12 @@ final class DeviceThumbnailStore {
                 onChange?(identifier)
                 continue
             }
+            if entry.active && !wanted.contains(identifier) { stop(entry, preservingFrame: true) }
         }
-        let wanted = Set(visible.map { InventoryDevice.simulator($0).id })
-        for (identifier, entry) in entries where entry.active && !wanted.contains(identifier) {
-            stop(entry, preservingFrame: true)
-        }
-        for device in visible {
-            let identifier = InventoryDevice.simulator(device).id
+        for identifier in visible {
+            guard entries[identifier]?.active != true, let device = bootedDevice(identifier) else { continue }
             let entry = entries[identifier] ?? Entry(device)
             entries[identifier] = entry
-            guard !entry.active else { continue }
             entry.active = true
             let connect = connect
             let waitToRetry = waitToRetry

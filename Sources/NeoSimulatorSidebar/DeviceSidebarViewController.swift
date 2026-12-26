@@ -521,22 +521,16 @@ package final class DeviceSidebarViewController: NSViewController, NSOutlineView
     }
 
     private func updateThumbnails() {
-        let booted = devicesByID.values.compactMap { device -> SimulatorHostDevice? in
-            guard case .simulator(let simulator) = device, simulator.state == .booted else { return nil }
-            return simulator
-        }
-        var visible: [SimulatorHostDevice] = []
+        var visible: [DeviceInventoryID] = []
         let range = table.rows(in: table.visibleRect)
         let window = view.window
         if window?.isVisible == true, window?.occlusionState.contains(.visible) == true,
            splitViewItem?.isCollapsed == false, range.location != NSNotFound {
             for index in range.location..<NSMaxRange(range) {
-                guard let row = table.item(atRow: index) as? DeviceRow,
-                      case .simulator(let device) = devicesByID[row.id], device.state == .booted else { continue }
-                visible.append(device)
+                if let row = table.item(atRow: index) as? DeviceRow { visible.append(row.id) }
             }
         }
-        thumbnails.update(visible: visible, booted: booted)
+        thumbnails.update(visible: visible, inventory: devicesByID)
         if range.location != NSNotFound {
             for index in range.location..<NSMaxRange(range) {
                 if let row = table.item(atRow: index) as? DeviceRow { refreshThumbnail(for: row.id) }
