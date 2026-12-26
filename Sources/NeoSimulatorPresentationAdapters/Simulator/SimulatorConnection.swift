@@ -580,11 +580,12 @@ package final class SimulatorConnection: SimulatorDisplay {
     }
     package func stop() async throws {
         disconnect()
+        let deadline = ContinuousClock.now + HostPreferences.terminationLimit
         var failures: [String] = []
         // Input that is still connecting has sent the guest nothing. The activation stops what no display took up, also
         // what answers after this returned, and this reports what it has not finished.
         if let inputActivation {
-            if await !inputActivation.ends(before: ContinuousClock.now + HostPreferences.terminationLimit) {
+            if await !inputActivation.ends(before: deadline) {
                 failures.append("The device's native input had not finished connecting.")
             }
             do { try await inputActivation.stopUnactivated() }
@@ -606,12 +607,15 @@ package final class SimulatorConnection: SimulatorDisplay {
             do { try await screenInput.stop() }
             catch { failures.append("Could not release the native touchscreen and buttons: \(error.localizedDescription)") }
         }
-        guard !failures.isEmpty else { return }
-        let failure = SimulatorError.operation(failures.joined(separator: "\n"))
         // Only a shut-down guest (SimDeviceState 1) no longer holds the input. Shutting down (4) and a state that
         // cannot be read keep the failure, and the services for the next call.
-        guard (try? await device.currentState()) == 1 else { throw failure }
-        hostLog(failure.localizedDescription)
+        if !failures.isEmpty, (try? await device.currentState()) == 1 {
+            hostLog(SimulatorError.operation(failures.joined(separator: "\n")).localizedDescription)
+            failures.removeAll()
+        }
+        do { try await nativeCanvas?.finishRendering(before: deadline) }
+        catch { failures.append(error.localizedDescription) }
+        if !failures.isEmpty { throw SimulatorError.operation(failures.joined(separator: "\n")) }
     }
     isolated deinit { disconnect() }
 

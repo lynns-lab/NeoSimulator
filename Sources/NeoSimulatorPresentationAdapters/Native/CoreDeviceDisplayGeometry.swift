@@ -1,6 +1,7 @@
 import ABIBridge
 import AppKit
 import NeoSimulatorDeviceIO
+import ObjectiveC
 import Observation
 import ObservationBridge
 import SwiftUI
@@ -314,11 +315,7 @@ package final class NativeDeviceCanvas {
     package var visibleDisplays: [AnyHashable] { presentation.visibleDisplays }
     package var onSizeChange: (() -> Void)?
 
-    package var inputView: NSView {
-        hosting.inputView {
-            NSStringFromClass(type(of: $0)) == "CoreDevicePopDeviceKitExtension.RealityRendererHostView"
-        }
-    }
+    package var inputView: NSView { hosting.inputView }
 
     package struct Bindings {
         let make: NativeSwiftFunction<(UUID) -> NativeSwiftValue>
@@ -567,14 +564,22 @@ package final class NativeDeviceCanvas {
     package func disconnect() {
         hosting.projection = nil
         poseControls.disconnect()
-        hosting.content = nil
-        hosting.rootView = AnyView(EmptyView())
+        hosting.disconnect()
+    }
+
+    func finishRendering(before deadline: ContinuousClock.Instant) async throws {
+        try await hosting.finishRendering(before: deadline)
     }
 }
 
 @MainActor
 package final class NativeCanvasHostingView: NSHostingView<AnyView> {
-    package var content: AnyView?
+    private var content: AnyView?
+    private weak var rendererLifetime: RendererLifetime?
+    private static var rendererLifetimeKey: UInt8 = 0
+    var isRenderingSurface: (NSView) -> Bool = {
+        NSStringFromClass(type(of: $0)) == "CoreDevicePopDeviceKitExtension.RealityRendererHostView"
+    }
     package var contentSize: (() -> CGSize)?
     package var projection: NativeCanvasProjection?
     private weak var hostingWindow: NSWindow?
@@ -585,17 +590,69 @@ package final class NativeCanvasHostingView: NSHostingView<AnyView> {
     package override var intrinsicContentSize: NSSize { contentSize?() ?? super.intrinsicContentSize }
     package required init(rootView: AnyView) { content = rootView; super.init(rootView: rootView) }
     package required init?(coder: NSCoder) { nil }
+
+    // RealityIO can still be loading the device when the window closes. Exiting while it does so
+    // lets its workers access USD state during process teardown. Only the retiring renderers hold
+    // this signal, so the last one released finishes the wait even across presentation moves.
+    private final class RendererLifetime: Sendable {
+        let finished: Task<Void, Never>
+        private let signal: AsyncStream<Never>.Continuation
+
+        init() {
+            let (released, signal) = AsyncStream.makeStream(of: Never.self)
+            self.signal = signal
+            finished = Task { for await _ in released {} }
+        }
+
+        deinit { signal.finish() }
+    }
+
+    private func retireRenderer() {
+        guard let renderer = renderingSurface else { return }
+        let lifetime = rendererLifetime ?? RendererLifetime()
+        unsafe objc_setAssociatedObject(renderer, &Self.rendererLifetimeKey, lifetime, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+        rendererLifetime = lifetime
+    }
+
+    package override func viewWillMove(toWindow newWindow: NSWindow?) {
+        // A request for the input view can lay out a renderer before the first window attachment.
+        if content != nil { retireRenderer() }
+        super.viewWillMove(toWindow: newWindow)
+    }
+
+    func disconnect() {
+        guard content != nil else { return }
+        retireRenderer()
+        content = nil
+        rootView = AnyView(EmptyView())
+        // Detached hosts no longer get a layout pass that removes the representable.
+        if rendererLifetime != nil {
+            needsLayout = true
+            layoutSubtreeIfNeeded()
+        }
+    }
+
+    func finishRendering(before deadline: ContinuousClock.Instant) async throws {
+        if let finished = rendererLifetime?.finished, await !finished.ends(before: deadline), rendererLifetime != nil {
+            throw RemoteScreenError.unavailable("native-device-renderer", "The device's 3D renderer did not finish before the screen stopped.")
+        }
+    }
+
     /// Focus can be requested immediately after attachment, before SwiftUI creates the replacement input views.
-    package func inputView(where matches: (NSView) -> Bool) -> NSView {
+    var inputView: NSView {
         layoutSubtreeIfNeeded()
+        return renderingSurface ?? self
+    }
+
+    fileprivate var renderingSurface: NSView? {
         func find(in view: NSView) -> NSView? {
-            if matches(view) { return view }
+            if isRenderingSurface(view) { return view }
             for child in view.subviews {
                 if let input = find(in: child) { return input }
             }
             return nil
         }
-        return find(in: self) ?? self
+        return find(in: self)
     }
     package override func layout() {
         super.layout()
@@ -742,7 +799,7 @@ package final class NativeCanvasProjection {
         guard !current.isEmpty, let screen = hosting.window?.screen else { return }
         // Keep the complete canvas while its bezel is unknown. Frameless displays need no artwork,
         // and point conversion is independent of either measurement.
-        let surface = Self.renderingSurface(in: hosting)?.bounds.size
+        let surface = hosting.renderingSurface?.bounds.size
         let pointScale = pointsPerInch.map { $0 / Self.hostDensity(on: screen) } ?? 1
         // The screens alone show how far the picture has come, before the bezel's width is known as well.
         let shown = Self.viewport(for: current, frameMargin: 0)
@@ -856,12 +913,6 @@ package final class NativeCanvasProjection {
         guard !result.isNull, zoom > 0 else { return nil }
         // DeviceKit zooms around the surface's center.
         return result.applying(CGAffineTransform(scaleX: 1 / zoom, y: 1 / zoom))
-    }
-
-    /// The view that DeviceKit draws its device in.
-    private static func renderingSurface(in view: NSView) -> NSView? {
-        if NSStringFromClass(type(of: view)) == "CoreDevicePopDeviceKitExtension.RealityRendererHostView" { return view }
-        return view.subviews.lazy.compactMap { renderingSurface(in: $0) }.first
     }
 
     /// The room around the device that the pop renderer's controls beside the device's buttons take.
