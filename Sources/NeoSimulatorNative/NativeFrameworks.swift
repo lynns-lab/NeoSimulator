@@ -90,7 +90,11 @@ package enum NativeFrameworks {
             let prefix = toolkit.path + "/"
             for index in 0..<count {
                 guard let pointer = _dyld_get_image_name(index) else { continue }
-                let path = URL(fileURLWithPath: String(cString: pointer)).resolvingSymlinksInPath().path
+                // Libraries in the active dyld cache can have no file on disk. Still check their image names.
+                let name = String(cString: pointer)
+                let path = _dyld_shared_cache_contains_path(name)
+                    ? name
+                    : URL(filePath: name, directoryHint: .notDirectory).resolvingSymlinksInPath().path
                 if path.contains("/DeviceHub.app/") { throw NativeRuntimeError.forbiddenImage(path: path) }
                 if path.contains("/SimulatorKit.framework/") || path.contains("/IDEPlaygroundSimulator.framework/"),
                    !path.hasPrefix(prefix) {
