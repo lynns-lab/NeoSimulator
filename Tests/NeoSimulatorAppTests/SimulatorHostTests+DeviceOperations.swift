@@ -329,7 +329,7 @@ extension SimulatorHostTests {
             try await channel.read("hold the set", limit: .milliseconds(20)) { release.wait() }
         }
 
-        let host = try SimulatorScreenHost(runtime: runtime.io, conflicts: HostConflictMonitor(), headless: true, inProcess: true)
+        let host = try SimulatorScreenHost(runtime: runtime.io, headless: true, inProcess: true)
         let scans = AsyncStream<Void>.makeStream()
         host.onOwnershipChange = { _ in scans.continuation.yield() }
         try await host.start(attachingBootedDevices: false)

@@ -1174,7 +1174,7 @@ struct CaptureThumbnailTests {
     /// The saving host: a real one in this process, with no device, which stops as a public context's does. Its captures
     /// report as those of its device windows do once those have closed.
     private func stoppingHost(limit: Duration = .milliseconds(50)) async throws -> (host: SimulatorScreenHost, reported: () -> [String]) {
-        let host = try SimulatorScreenHost(runtime: try await loadTestRuntime().io, conflicts: HostConflictMonitor(),
+        let host = try SimulatorScreenHost(runtime: try await loadTestRuntime().io,
                                            presenter: DeviceWindowPresenter(), inProcess: true)
         host.captureFinishLimit = limit
         final class Reports { var messages: [String] = [] }
@@ -1183,7 +1183,7 @@ struct CaptureThumbnailTests {
         return (host, { reports.messages })
     }
 
-    @Test(.enabled("Another host would refuse this one.") { await noOtherHostIsDisplaying() })
+    @Test
     func aFailureThatOutlastsAStopReachesOnErrorOnceAndNoRetryClaimsACleanFinishWhileTheCaptureIsUnsaved() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -1248,7 +1248,7 @@ struct CaptureThumbnailTests {
         return content
     }
 
-    @Test(.enabled("Another host would refuse this one.") { await noOtherHostIsDisplaying() })
+    @Test
     func aFailureArrivingWhileARetriedStopWaitsIsThrownByThatStopAloneUntilAcknowledged() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -1279,7 +1279,7 @@ struct CaptureThumbnailTests {
         #expect(FileManager.default.fileExists(atPath: content.file.path))
     }
 
-    @Test(.enabled("Another host would refuse this one.") { await noOtherHostIsDisplaying() })
+    @Test
     func aSaveThatSucceedsAfterAStopGaveUpSettlesOnceWithNothingToReport() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)

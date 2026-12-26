@@ -109,7 +109,7 @@ struct SimulatorHostTests {
         do {
             let identifier = UUID().uuidString
             let set = runtime.io.openDeviceSet(at: directory.path, listing: [identifier])
-            let host = try SimulatorScreenHost(runtime: runtime.io, conflicts: HostConflictMonitor(), headless: true, inProcess: true)
+            let host = try SimulatorScreenHost(runtime: runtime.io, headless: true, inProcess: true)
             try await host.start(attachingBootedDevices: false)
             #expect(host.isObservingTestingSet)
             return (host, SimulatorDeviceIdentifier(identifier, deviceSetPath: directory.path), set.channel, cleanUp)

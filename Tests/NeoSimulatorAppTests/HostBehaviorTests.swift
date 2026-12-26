@@ -379,7 +379,7 @@ struct HostBehaviorTests {
         let center = NotificationCenter()
         let url = URL(filePath: "/Xcode.app/Contents/Applications/DeviceHub.app")
         let monitor = HostConflictMonitor(
-            notificationCenter: center,
+            notificationCenter: center, runningApplications: { _ in [] },
             allowsDeviceHub: { pid, bundleURL in
                 ownsCompanion && pid == 101 && bundleURL == url
             })
@@ -407,7 +407,7 @@ struct HostBehaviorTests {
 
     @Test func launchConflictFromBackgroundThreadIsRetainedDuringStartup() throws {
         let center = NotificationCenter()
-        let monitor = HostConflictMonitor(notificationCenter: center)
+        let monitor = HostConflictMonitor(notificationCenter: center, runningApplications: { _ in [] })
         let application = FixtureRunningApplication()
         let posted = DispatchSemaphore(value: 0)
         // Avoid shared dispatch workers while deliberately blocking the main actor during startup.
