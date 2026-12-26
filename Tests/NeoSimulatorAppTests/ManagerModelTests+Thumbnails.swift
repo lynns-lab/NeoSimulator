@@ -34,6 +34,155 @@ extension ManagerModelTests {
         }
     }
 
+    @Test func aThumbnailKeepsTheActivePanelWhenTheOtherPanelReportsAFrame() {
+        typealias Panel = SimulatorScreenThumbnail.PanelSelection
+        typealias Display = CoreDeviceDisplayGeometry.DisplayState
+        let cover = Display(identifier: 1, isBuiltIn: true, isActive: false, isExternal: false, isPrimary: true)
+        let inner = Display(identifier: 3, isBuiltIn: true, isActive: true, isExternal: false, isPrimary: false)
+        let stream = Display(identifier: 5, isBuiltIn: false, isActive: true, isExternal: false, isPrimary: false)
+        let panel = Panel.builtInDisplay(in: [stream, cover, inner])
+        let ids: [UInt32] = [cover.identifier, inner.identifier]
+        #expect(panel.candidates([cover.identifier], reporting: cover.identifier) == nil)
+        #expect(panel.candidates(ids, reporting: nil) == [inner.identifier])
+        #expect(panel.candidates(ids, reporting: cover.identifier) == [inner.identifier])
+        #expect(Panel.waitingForDisplayInfo.candidates(ids, reporting: cover.identifier) == nil)
+        #expect(Panel.simulatorKit.candidates([], reporting: nil) == nil)
+        #expect(Panel.simulatorKit.candidates([cover.identifier], reporting: nil) == [cover.identifier])
+        #expect(Panel.simulatorKit.candidates(ids, reporting: inner.identifier) == [inner.identifier, cover.identifier])
+    }
+
+    @Test func aVisibleThumbnailFollowsCoreDeviceAfterDiscoveryAndStreamFailures() async throws {
+        typealias Panel = SimulatorScreenThumbnail.PanelSelection
+        let source = SimulatorHostTests.RecordSourceFixture()
+        let cover = SimulatorHostTests.RecordFixture()
+        let inner = SimulatorHostTests.RecordFixture()
+        inner.connected = true
+        cover.connected = true
+        source.current = cover
+        let failure = DeviceIOError.temporary("fixture", "CoreDevice interrupted the connection.")
+        source.readFailure = failure
+        var retries: [Duration] = []
+        var displays: [Panel] = []
+        let observation = Task {
+            await SimulatorScreenThumbnail.followPanels(source: source, snapshot: { record in
+                record === cover ? .active(1) : .active(3)
+            }, select: { displays.append($0) }, waitToRetry: { duration in
+                retries.append(duration)
+                source.readFailure = nil
+                await Task.yield()
+            })
+        }
+        defer { observation.cancel() }
+        try await wait { displays.last == .active(1) && source.followers(of: cover) == 1 }
+        #expect(displays.first == .simulatorKit)
+        try await source.changeList(to: inner)
+        try await wait { displays.last == .active(3) && source.followers(of: inner) == 1 }
+        source.endStreams(throwing: failure)
+        source.current = cover
+        try await wait { displays.last == .active(1) && source.followers(of: cover) == 1 }
+        #expect(retries.count == 2)
+        observation.cancel()
+        await observation.value
+        try await wait { source.followers == 0 }
+        #expect(retries.count == 2)
+    }
+
+    @Test func aThumbnailCanUseSimulatorKitAndStopWhileCoreDeviceIsStalled() async throws {
+        typealias Panel = SimulatorScreenThumbnail.PanelSelection
+        let source = SimulatorHostTests.RecordSourceFixture()
+        let record = SimulatorHostTests.RecordFixture()
+        let held = SimulatorHostTests.HeldCalls<Bool>()
+        record.heldConnection = held
+        record.connected = true
+        source.current = record
+        var displays: [Panel] = []
+        let observation = Task {
+            await SimulatorScreenThumbnail.followPanels(source: source, snapshot: { _ in .active(3) },
+                                                         select: { displays.append($0) })
+        }
+        defer { observation.cancel(); held.finish(.failure(CancellationError())) }
+        try await wait { held.isHolding && source.followers(of: record) == 1 }
+        try await wait { displays.last == .simulatorKit }
+        record.heldConnection = nil
+        held.finish(.success(true))
+        try await wait { displays.last == .active(3) }
+        record.heldConnection = held
+        source.change(of: record)
+        try await wait { held.isHolding }
+        observation.cancel()
+        try await wait { source.followers == 0 }
+        held.finish(.success(false))
+        await observation.value
+        #expect(displays.last == .active(3))
+    }
+
+    @Test func aReplacementPanelDoesNotWaitForThePreviousRecordToAnswer() async throws {
+        typealias Panel = SimulatorScreenThumbnail.PanelSelection
+        let source = SimulatorHostTests.RecordSourceFixture()
+        let previous = SimulatorHostTests.RecordFixture()
+        let current = SimulatorHostTests.RecordFixture()
+        previous.connected = true
+        current.connected = true
+        source.current = previous
+        let held = SimulatorHostTests.HeldCalls<Bool>()
+        var displays: [Panel] = []
+        let observation = Task {
+            await SimulatorScreenThumbnail.followPanels(source: source, snapshot: { record in
+                record === previous ? .active(1) : .active(3)
+            }, select: { displays.append($0) })
+        }
+        defer { observation.cancel(); held.finish(.failure(CancellationError())) }
+        try await wait { displays.last == .active(1) && source.followers(of: previous) == 1 }
+        previous.heldConnection = held
+        source.change(of: previous)
+        try await wait { held.isHolding }
+        try await source.changeList(to: current)
+        try await wait { displays.last == .active(3) && source.followers(of: current) == 1 }
+        held.finish(.success(true))
+        await Task.yield()
+        #expect(displays.last == .active(3))
+    }
+
+    @Test func aThumbnailFollowsDisplayInfoAsItAppearsAndDisappearsOnTheSameRecord() async throws {
+        typealias Panel = SimulatorScreenThumbnail.PanelSelection
+        let source = SimulatorHostTests.RecordSourceFixture()
+        let record = SimulatorHostTests.RecordFixture()
+        record.connected = true
+        source.current = record
+        let held = SimulatorHostTests.HeldCalls<Bool>()
+        var current: Panel?
+        var displays: [Panel] = []
+        let observation = Task {
+            await SimulatorScreenThumbnail.followPanels(source: source, snapshot: { _ in current },
+                                                         select: { displays.append($0) })
+        }
+        defer { observation.cancel(); held.finish(.failure(CancellationError())) }
+        try await wait { source.followers(of: record) == 1 && displays.last == .simulatorKit }
+        current = .active(1)
+        source.change(of: record)
+        try await wait { displays.last == .active(1) }
+        record.heldConnection = held
+        source.change(of: record)
+        try await wait { held.isHolding }
+        for _ in 0..<15 {
+            source.change(of: record)
+            await Task.yield()
+        }
+        #expect(held.calls == 1)
+        current = .active(3)
+        held.finish(.success(true))
+        // Further notifications must not starve a valid snapshot while the next check is suspended.
+        try await wait { held.isHolding }
+        #expect(displays.last == .active(3))
+        record.heldConnection = nil
+        current = nil
+        held.finish(.success(true))
+        try await wait { displays.last == .simulatorKit }
+        current = .active(1)
+        source.change(of: record)
+        try await wait { displays.last == .active(1) }
+    }
+
     @Test func thumbnailsReleaseLiveSurfacesAndKeepOnlyFrozenImagesOffscreen() async throws {
         let device = SimulatorHostDevice(identifier: "thumbnail", name: "Phone", descriptiveName: "Phone",
             runtimeIdentifier: "runtime", runtimeName: "iOS", productFamily: "iPhone", state: .booted)
