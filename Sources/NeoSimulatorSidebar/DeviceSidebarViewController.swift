@@ -4,6 +4,7 @@ import NeoSimulatorHostSupport
 import NeoSimulatorDeviceIO
 import NeoSimulatorKit
 import NeoSimulatorManager
+import Observation
 import ObservationBridge
 import SwiftUI
 
@@ -19,7 +20,7 @@ package final class DeviceSidebarViewController: NSViewController, NSOutlineView
     /// Fills the context menu with the actions for the devices it targets.
     package var populateDeviceMenu: ((NSMenu, [InventoryDevice]) -> Void)?
     package var onOpenCompactScreen: ((InventoryDevice) -> Void)?
-    private var manager: SimulatorManagerModel { model.manager }
+    private var manager: SimulatorManagerModel { model.listing.manager }
     private let screens: DeviceScreens
     private let artworkCache: DeviceArtworkCache
     private let table = NSOutlineView()
@@ -35,14 +36,14 @@ package final class DeviceSidebarViewController: NSViewController, NSOutlineView
     private weak var splitViewItem: NSSplitViewItem?
     private var collapseObservation: NSKeyValueObservation?
     private var notificationObservers: [any NSObjectProtocol] = []
-    private var inventoryObservation: PortableObservationTracking.Token?
     private var progressObservation: PortableObservationTracking.Token?
     private var screensObservation: PortableObservationTracking.Token?
     private var statusObservation: PortableObservationTracking.Token?
     private var shownStatus: DeviceSidebarModel.Status?
     private var thumbnailRefreshScheduled = false
     private var updatingSelection = false
-    private var loadedRows = false
+    private enum RowState { case unloaded, current, invalidated }
+    private var rowState = RowState.unloaded
     private var displayedGrouping = false
     private var displayedProgressIDs: Set<DeviceInventoryID> = []
     private var displayedScreenIDs: Set<DeviceInventoryID> = []
@@ -114,6 +115,12 @@ package final class DeviceSidebarViewController: NSViewController, NSOutlineView
         ) { [weak self] _ in
             MainActor.assumeIsolated { self?.scheduleThumbnailRefresh() }
         })
+        for name in [NSNotification.Name.NSCalendarDayChanged, .NSSystemTimeZoneDidChange,
+                     .NSSystemClockDidChange, NSLocale.currentLocaleDidChangeNotification] {
+            notificationObservers.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.model.listing.calendarOrLocaleDidChange() }
+            })
+        }
         // Thumbnails stream only while the window shows this list.
         for name in [NSWindow.didChangeOcclusionStateNotification, NSWindow.didMiniaturizeNotification,
                      NSWindow.didDeminiaturizeNotification, NSWindow.willCloseNotification] {
@@ -148,7 +155,7 @@ package final class DeviceSidebarViewController: NSViewController, NSOutlineView
 
     override package func viewDidLoad() {
         super.viewDidLoad()
-        observeInventory()
+        applyRows()
         observeProgress()
         observeScreens()
         statusObservation = withPortableContinuousObservation { [weak self] _ in self?.updateStatus() }
@@ -197,54 +204,46 @@ package final class DeviceSidebarViewController: NSViewController, NSOutlineView
     /// Lists the model's devices again and keeps the selection that they still contain.
     package func update(animated: Bool = false) {
         loadViewIfNeeded()
-        rememberCollapsedGroups()
-        updatingSelection = true
-        NSAnimationContext.runAnimationGroup { context in
-            let animates = animated && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-            if !animates { context.duration = 0 }
-            reloadRows(effect: animates ? .effectFade : [])
-            restoreGroupExpansion()
-        }
-        restoreVisibleSelection()
-        updatingSelection = false
-        loadedRows = true
-        scheduleThumbnailRefresh()
+        applyRows(animated: animated)
         onSelectionChange?(false)
-        updateFilterItem()
-        updateStatus()
     }
 
     /// Selects one device and reveals its row. The caller follows the new selection.
     package func select(_ identifier: DeviceInventoryID) {
         loadViewIfNeeded()
-        model.select([identifier])
-        updatingSelection = true
-        NSAnimationContext.runAnimationGroup { context in
-            context.duration = 0
-            reloadRows()
-        }
-        if model.options.showGroups, let group = groups.first(where: { $0.rows.contains { $0.id == identifier } }) {
-            model.setCollapsed(false, group: group.id)
-        }
-        restoreGroupExpansion()
-        restoreVisibleSelection()
-        updatingSelection = false
-        scheduleThumbnailRefresh()
+        model.selection.replace(with: [identifier])
+        applyRows(revealing: identifier)
         if let row = table.selectedRowIndexes.first { table.scrollRowToVisible(row) }
+    }
+
+    private func applyRows(animated: Bool = false, revealing identifier: DeviceInventoryID? = nil) {
+        updatingSelection = true
+        defer { updatingSelection = false }
+        if rowState != .current {
+            rememberCollapsedGroups()
+            NSAnimationContext.runAnimationGroup { context in
+                let animates = animated && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+                if !animates { context.duration = 0 }
+                reloadRows(effect: animates ? .effectFade : [])
+                restoreGroupExpansion()
+            }
+            updateFilterItem()
+            updateStatus()
+        }
+        if let identifier, displayedGrouping, let row = rowsByID[identifier], table.row(forItem: row) < 0,
+           let group = groups.first(where: { $0.rows.contains(row) }) {
+            model.setCollapsed(false, group: group.id)
+            table.expandItem(group)
+        }
+        restoreVisibleSelection()
+        scheduleThumbnailRefresh()
     }
 
     /// The devices of the rows that the outline selects, which excludes those its filters hide.
     package var visibleSelectedDevices: [InventoryDevice] {
-        let identifiers = Set(table.selectedRowIndexes.compactMap { (table.item(atRow: $0) as? DeviceRow)?.id })
-        return rows.compactMap { device(for: $0) }.filter { identifiers.contains($0.id) }
-    }
-
-    private func observeInventory() {
-        inventoryObservation = withPortableContinuousObservation { [weak self, manager] event in
-            _ = manager.inventory
-            _ = manager.activeStates
-            guard event.kind != .initial else { return }
-            Task { @MainActor [weak self] in self?.update(animated: true) }
+        table.selectedRowIndexes.compactMap { index in
+            guard let row = table.item(atRow: index) as? DeviceRow else { return nil }
+            return device(for: row)
         }
     }
 
@@ -291,7 +290,7 @@ package final class DeviceSidebarViewController: NSViewController, NSOutlineView
     private func device(for row: DeviceRow) -> InventoryDevice? { devicesByID[row.id] }
 
     private func rememberCollapsedGroups() {
-        guard model.options.showGroups, loadedRows else { return }
+        guard displayedGrouping, rowState != .unloaded else { return }
         for group in groups where table.row(forItem: group) >= 0 {
             model.setCollapsed(!table.isItemExpanded(group), group: group.id)
         }
@@ -310,15 +309,18 @@ package final class DeviceSidebarViewController: NSViewController, NSOutlineView
         model.setCollapsed(true, group: group.id)
     }
 
-    private func reloadRows(effect: NSTableView.AnimationOptions = []) {
+    private func reloadRows(effect: NSTableView.AnimationOptions) {
+        let loaded = rowState != .unloaded
+        rowState = .current
         let previousDevices = devicesByID
         let previousActiveStates = displayedActiveStates
         let previousRoots: [NSObject] = displayedGrouping ? groups : rows
         let previousChildren = Dictionary(uniqueKeysWithValues: groups.map { ($0, $0.rows) })
         let expanded = Set(groups.filter { table.isItemExpanded($0) })
-        let showGroups = model.options.showGroups
+        let showGroups = model.listing.options.showGroups
+        displayedGrouping = showGroups
         rebuildRows()
-        if loadedRows {
+        if loaded {
             let roots: [NSObject] = showGroups ? groups : rows
             // AppKit ignores child insertions and removals under a collapsed parent.
             // Replace that parent so expanding it reads the current children.
@@ -343,16 +345,17 @@ package final class DeviceSidebarViewController: NSViewController, NSOutlineView
         } else {
             table.reloadData()
         }
-        displayedGrouping = showGroups
     }
 
     private func updateChildren(of parent: Any?, from previous: [NSObject], to current: [NSObject],
                                 replacing replaced: Set<NSObject> = [], effect: NSTableView.AnimationOptions) {
+        if replaced.isEmpty, previous == current { return }
         let retained = Set(current).subtracting(replaced)
         let removed = IndexSet(previous.indices.filter { !retained.contains(previous[$0]) })
         if !removed.isEmpty { table.removeItems(at: removed, inParent: parent, withAnimation: effect) }
         var working = previous.filter { retained.contains($0) }
         for (index, item) in current.enumerated() {
+            if index < working.count, working[index] === item { continue }
             if let source = working.firstIndex(of: item) {
                 if source != index {
                     table.moveItem(at: source, inParent: parent, to: index, inParent: parent)
@@ -366,11 +369,22 @@ package final class DeviceSidebarViewController: NSViewController, NSOutlineView
     }
 
     private func rebuildRows() {
-        devicesByID = Dictionary(manager.inventory.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let (inventory, activeStates, presentation) = withObservationTracking {
+            model.listing.snapshot
+        } onChange: { [weak self] in
+            // Every input belongs to the main actor. A selection in this turn must see the new rows
+            // even before the coalesced update runs.
+            MainActor.assumeIsolated {
+                self?.rowState = .invalidated
+                Task { @MainActor [weak self] in
+                    guard let self, self.rowState == .invalidated else { return }
+                    self.update(animated: true)
+                }
+            }
+        }
+        devicesByID = Dictionary(uniqueKeysWithValues: inventory.map { ($0.id, $0) })
         rowsByID = rowsByID.filter { devicesByID[$0.key] != nil }
-        displayedActiveStates = manager.activeStates
-        let presentation = DeviceBrowserPresentation(devices: model.filteredDevices, sortOrder: model.options.sortOrder,
-                                                     activeStates: displayedActiveStates)
+        displayedActiveStates = activeStates
         rows = presentation.devices.map { device in
             if let row = rowsByID[device.id] { return row }
             let row = DeviceRow(id: device.id)
@@ -387,16 +401,21 @@ package final class DeviceSidebarViewController: NSViewController, NSOutlineView
     }
 
     private func restoreGroupExpansion() {
-        guard model.options.showGroups else { return }
+        guard model.listing.options.showGroups else { return }
         for group in groups where !model.collapsedGroups.contains(group.id) { table.expandItem(group) }
     }
 
     private func restoreVisibleSelection() {
-        let selected = model.selectedIdentifiers
-        let indexes = IndexSet((0..<table.numberOfRows).filter { index in
-            (table.item(atRow: index) as? DeviceRow).map { selected.contains($0.id) } ?? false
+        let indexes = visibleSelectionIndexes
+        if table.selectedRowIndexes != indexes { table.selectRowIndexes(indexes, byExtendingSelection: false) }
+    }
+
+    private var visibleSelectionIndexes: IndexSet {
+        IndexSet(model.selection.savedIDs.compactMap { id in
+            guard let row = rowsByID[id] else { return nil }
+            let index = table.row(forItem: row)
+            return index >= 0 ? index : nil
         })
-        table.selectRowIndexes(indexes, byExtendingSelection: false)
     }
 
     private func updateStatus() {
@@ -407,7 +426,7 @@ package final class DeviceSidebarViewController: NSViewController, NSOutlineView
         }
         status.isHidden = !rows.isEmpty
         scroll.isHidden = rows.isEmpty
-        let hasInventory = !manager.inventory.isEmpty
+        let hasInventory = !manager.registry.devices.isEmpty
         issueAccessory.update(
             issue: hasInventory ? manager.backgroundIssue : nil,
             activity: hasInventory ? manager.globalActivity : nil)
@@ -417,12 +436,12 @@ package final class DeviceSidebarViewController: NSViewController, NSOutlineView
 
     package func outlineView(_ outlineView: NSOutlineView, numberOfChildrenOfItem item: Any?) -> Int {
         if let group = item as? DeviceGroup { return group.rows.count }
-        return item == nil ? (model.options.showGroups ? groups.count : rows.count) : 0
+        return item == nil ? (displayedGrouping ? groups.count : rows.count) : 0
     }
 
     package func outlineView(_ outlineView: NSOutlineView, child index: Int, ofItem item: Any?) -> Any {
         if let group = item as? DeviceGroup { return group.rows[index] }
-        return model.options.showGroups ? groups[index] as Any : rows[index] as Any
+        return displayedGrouping ? groups[index] as Any : rows[index] as Any
     }
 
     package func outlineView(_ outlineView: NSOutlineView, isItemExpandable item: Any) -> Bool { item is DeviceGroup }
@@ -517,7 +536,7 @@ package final class DeviceSidebarViewController: NSViewController, NSOutlineView
     }
 
     private func updateThumbnails() {
-        let booted = manager.inventory.compactMap { device -> SimulatorHostDevice? in
+        let booted = devicesByID.values.compactMap { device -> SimulatorHostDevice? in
             guard case .simulator(let simulator) = device, simulator.state == .booted else { return nil }
             return simulator
         }
@@ -549,17 +568,15 @@ package final class DeviceSidebarViewController: NSViewController, NSOutlineView
 
     package func outlineViewSelectionDidChange(_ notification: Notification) {
         guard !updatingSelection else { return }
+        guard table.selectedRowIndexes != visibleSelectionIndexes else { return }
         let selection = Set(table.selectedRowIndexes.compactMap { (table.item(atRow: $0) as? DeviceRow)?.id })
-        let selected = model.selectedIdentifiers
-        let visibleSelection = Set(rows.filter { selected.contains($0.id) && table.row(forItem: $0) >= 0 }.map(\.id))
-        guard selection != visibleSelection else { return }
-        model.select(selection)
+        model.selection.replace(with: selection)
         scheduleThumbnailRefresh()
         onSelectionChange?(true)
     }
 
     package func controlTextDidChange(_ notification: Notification) {
-        model.query = search.stringValue
+        model.listing.query = search.stringValue
         update()
     }
 
@@ -584,7 +601,7 @@ package final class DeviceSidebarViewController: NSViewController, NSOutlineView
     }
 
     private func updateFilterItem() {
-        let active = model.isFiltering
+        let active = model.listing.isFiltering
         (filterItem?.view as? NSButton)?.state = active ? .on : .off
         filterItem?.menuFormRepresentation?.state = active ? .on : .off
     }
@@ -604,7 +621,7 @@ package final class DeviceSidebarViewController: NSViewController, NSOutlineView
             let item = NSMenuItem(title: filter.title, action: #selector(filterKind(_:)), keyEquivalent: "")
             item.target = self
             item.tag = filter.rawValue
-            item.state = model.kindFilter == filter ? .on : .off
+            item.state = model.listing.kindFilter == filter ? .on : .off
             menu.addItem(item)
         }
         menu.addItem(.separator())
@@ -613,24 +630,24 @@ package final class DeviceSidebarViewController: NSViewController, NSOutlineView
             let item = NSMenuItem(title: filter.title, action: #selector(filterAvailability(_:)), keyEquivalent: "")
             item.target = self
             item.tag = filter.rawValue
-            item.state = model.availabilityFilter == filter ? .on : .off
+            item.state = model.listing.availabilityFilter == filter ? .on : .off
             menu.addItem(item)
         }
         let grouping = NSMenuItem(title: "Show Groups", action: #selector(toggleDeviceGroups(_:)), keyEquivalent: "")
         grouping.target = self
-        grouping.state = model.options.showGroups ? .on : .off
+        grouping.state = model.listing.options.showGroups ? .on : .off
         menu.addItem(grouping)
         menu.addItem(.separator())
         menu.addItem(.sectionHeader(title: "Device Family"))
         let allTypes = NSMenuItem(title: "All Families", action: #selector(filterFamily(_:)), keyEquivalent: "")
         allTypes.target = self
-        allTypes.state = model.familyFilter == nil ? .on : .off
+        allTypes.state = model.listing.familyFilter == nil ? .on : .off
         menu.addItem(allTypes)
-        for family in model.families {
+        for family in model.listing.families {
             let item = NSMenuItem(title: family, action: #selector(filterFamily(_:)), keyEquivalent: "")
             item.target = self
             item.representedObject = family
-            item.state = model.familyFilter == family ? .on : .off
+            item.state = model.listing.familyFilter == family ? .on : .off
             menu.addItem(item)
         }
         menu.addItem(.separator())
@@ -639,37 +656,36 @@ package final class DeviceSidebarViewController: NSViewController, NSOutlineView
             let item = NSMenuItem(title: order.title, action: #selector(sortDevices(_:)), keyEquivalent: "")
             item.target = self
             item.tag = order.rawValue
-            item.state = model.options.sortOrder == order ? .on : .off
+            item.state = model.listing.options.sortOrder == order ? .on : .off
             menu.addItem(item)
         }
     }
 
     @objc private func filterKind(_ sender: NSMenuItem) {
         guard let filter = DeviceSidebarModel.KindFilter(rawValue: sender.tag) else { return }
-        model.kindFilter = filter
+        model.listing.kindFilter = filter
         update(animated: true)
     }
 
     @objc private func filterAvailability(_ sender: NSMenuItem) {
         guard let filter = DeviceSidebarModel.AvailabilityFilter(rawValue: sender.tag) else { return }
-        model.availabilityFilter = filter
+        model.listing.availabilityFilter = filter
         update(animated: true)
     }
 
     @objc private func toggleDeviceGroups(_ sender: Any?) {
-        rememberCollapsedGroups()
-        model.options.showGroups.toggle()
+        model.listing.options.showGroups.toggle()
         update(animated: true)
     }
 
     @objc private func filterFamily(_ sender: NSMenuItem) {
-        model.familyFilter = sender.representedObject as? String
+        model.listing.familyFilter = sender.representedObject as? String
         update(animated: true)
     }
 
     @objc private func sortDevices(_ sender: NSMenuItem) {
         guard let order = SortOrder(rawValue: sender.tag) else { return }
-        model.options.sortOrder = order
+        model.listing.options.sortOrder = order
         update(animated: true)
     }
 }
