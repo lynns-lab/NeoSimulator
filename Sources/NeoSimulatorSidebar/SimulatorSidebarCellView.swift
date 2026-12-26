@@ -9,25 +9,26 @@ import SwiftUI
 final class SimulatorSidebarCellView: NSTableCellView {
     // ImageRenderer draws outside the window and needs its environment explicitly.
     private struct Snapshot: View {
-        var deviceRow: SidebarDeviceRow
-        var scheme: ColorScheme = .light
-        var direction: LayoutDirection = .leftToRight
-        var scale: CGFloat = 1
+        let drawing: SidebarDeviceRow.Drawing
+        let scheme: ColorScheme
+        let direction: LayoutDirection
+        let scale: CGFloat
 
         var body: some View {
-            deviceRow
+            drawing
                 .environment(\.colorScheme, scheme)
                 .environment(\.displayScale, scale)
                 .environment(\.layoutDirection, direction)
         }
     }
 
+    private var staticRow: SidebarDeviceRow?
     private var renderer: ImageRenderer<Snapshot>?
     private var hostingView: NSHostingView<SidebarDeviceRow>?
     private let thumbnail = DeviceThumbnailView()
     private var fadingThumbnail: NSAnimationContext?
 
-    var content: SidebarDeviceRow? { hostingView?.rootView ?? renderer?.content.deviceRow }
+    var content: SidebarDeviceRow? { hostingView?.rootView ?? staticRow }
 
     func configure(with row: DeviceSidebarModel.Row, device: InventoryDevice, artwork: DeviceArtworkModel) {
         if content?.row !== row, thumbnail.hasContent || fadingThumbnail != nil {
@@ -63,18 +64,17 @@ final class SimulatorSidebarCellView: NSTableCellView {
                 hostingView.rootView = content
                 return
             }
+            staticRow = nil
             renderer = nil
             let host = NSHostingView(rootView: content)
             host.sizingOptions = []
             host.frame = bounds
             addSubview(host, positioned: .below, relativeTo: thumbnail)
             hostingView = host
-        } else if let renderer {
-            renderer.content.deviceRow = content
         } else {
             hostingView?.removeFromSuperview()
             hostingView = nil
-            renderer = ImageRenderer(content: Snapshot(deviceRow: content))
+            staticRow = content
         }
         needsDisplay = true
     }
@@ -93,7 +93,7 @@ final class SimulatorSidebarCellView: NSTableCellView {
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
         hostingView?.rootView.secondaryColor = secondaryColor
-        renderer?.content.deviceRow.secondaryColor = secondaryColor
+        staticRow?.secondaryColor = secondaryColor
         needsDisplay = true
     }
 
@@ -108,16 +108,21 @@ final class SimulatorSidebarCellView: NSTableCellView {
 
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
-        guard let renderer, !renderer.content.deviceRow.row.showsProgress,
+        // AppKit tracks the reads in draw. The renderer only needs the resulting values.
+        guard let drawing = staticRow?.drawing, !drawing.showsProgress,
               let context = NSGraphicsContext.current?.cgContext else { return }
-        var snapshot = renderer.content
-        // AppKit tracks the dependencies of draw separately from SwiftUI inside ImageRenderer.
-        _ = snapshot.deviceRow.row.isActive
-        _ = snapshot.deviceRow.artwork.symbol
-        snapshot.scale = window?.backingScaleFactor ?? 1
-        snapshot.scheme = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? .dark : .light
-        snapshot.direction = userInterfaceLayoutDirection == .rightToLeft ? .rightToLeft : .leftToRight
-        renderer.content = snapshot
+        let snapshot = Snapshot(drawing: drawing,
+            scheme: effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? .dark : .light,
+            direction: userInterfaceLayoutDirection == .rightToLeft ? .rightToLeft : .leftToRight,
+            scale: window?.backingScaleFactor ?? 1)
+        let renderer: ImageRenderer<Snapshot>
+        if let current = self.renderer {
+            current.content = snapshot
+            renderer = current
+        } else {
+            renderer = ImageRenderer(content: snapshot)
+            self.renderer = renderer
+        }
         renderer.proposedSize = ProposedViewSize(bounds.size)
         // Drawing into AppKit's context avoids allocating a GPU image renderer just to display the sidebar.
         renderer.render(rasterizationScale: snapshot.scale) { size, render in
@@ -169,7 +174,7 @@ final class SimulatorSidebarCellView: NSTableCellView {
         didSet {
             guard oldValue != backgroundStyle else { return }
             hostingView?.rootView.isEmphasized = backgroundStyle == .emphasized
-            renderer?.content.deviceRow.isEmphasized = backgroundStyle == .emphasized
+            staticRow?.isEmphasized = backgroundStyle == .emphasized
             needsDisplay = true
         }
     }

@@ -13,27 +13,48 @@ struct SidebarDeviceRow: View {
     var showsThumbnail = false
     var secondaryColor: Color
 
+    var drawing: Drawing {
+        Drawing(name: name, subtitle: subtitle, version: version, secondaryColor: secondaryColor,
+            isEmphasized: isEmphasized, isActive: row.isActive, showsThumbnail: showsThumbnail,
+            symbol: artwork.symbol, showsProgress: row.showsProgress)
+    }
+
     var body: some View {
-        let secondary = isEmphasized ? AnyShapeStyle(.secondary) : AnyShapeStyle(secondaryColor)
-        HStack(spacing: 9) {
-            SidebarDeviceArtwork(model: artwork, isActive: row.isActive, isEmphasized: isEmphasized, showsSymbol: !showsThumbnail)
-            SidebarDeviceLabels(name: name, subtitle: subtitle, secondary: secondary)
-            HStack(spacing: 6) {
-                if row.showsProgress { ProgressView().controlSize(.small) }
-                Text(version)
-                    .font(.system(size: 12))
-                    .foregroundStyle(secondary)
+        drawing.transaction(value: row.id) { $0.disablesAnimations = true }
+    }
+
+    struct Drawing: View {
+        let name: String
+        let subtitle: String
+        let version: String
+        let secondaryColor: Color
+        let isEmphasized: Bool
+        let isActive: Bool
+        let showsThumbnail: Bool
+        let symbol: DeviceSymbolArtwork?
+        let showsProgress: Bool
+
+        var body: some View {
+            let secondary = isEmphasized ? AnyShapeStyle(.secondary) : AnyShapeStyle(secondaryColor)
+            HStack(spacing: 9) {
+                SidebarDeviceArtwork(symbol: symbol, isActive: isActive, isEmphasized: isEmphasized, showsSymbol: !showsThumbnail)
+                SidebarDeviceLabels(name: name, subtitle: subtitle, secondary: secondary)
+                HStack(spacing: 6) {
+                    if showsProgress { ProgressView().controlSize(.small) }
+                    Text(version)
+                        .font(.system(size: 12))
+                        .foregroundStyle(secondary)
+                }
+                .fixedSize()
             }
-            .fixedSize()
+            .foregroundStyle(isEmphasized ? AnyShapeStyle(.primary) : AnyShapeStyle(Color(nsColor: .textColor)))
+            .environment(\.backgroundProminence, isEmphasized ? .increased : .standard)
         }
-        .foregroundStyle(isEmphasized ? AnyShapeStyle(.primary) : AnyShapeStyle(Color(nsColor: .textColor)))
-        .environment(\.backgroundProminence, isEmphasized ? .increased : .standard)
-        .transaction(value: row.id) { $0.disablesAnimations = true }
     }
 }
 
 struct SidebarDeviceArtwork: View {
-    let model: DeviceArtworkModel
+    let symbol: DeviceSymbolArtwork?
     let isActive: Bool
     let isEmphasized: Bool
     var showsSymbol = true
@@ -69,7 +90,7 @@ struct SidebarDeviceArtwork: View {
                         Color(nsColor: isActive && !isEmphasized && colorScheme == .light ? .tertiarySystemFill : .clear),
                         lineWidth: 1)
                 }
-            if let symbol = model.symbol {
+            if let symbol {
                 Group {
                     if let resource = symbol.resource {
                         resource.palette(primary: outline, secondary: fill)
