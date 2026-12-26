@@ -135,7 +135,7 @@ final class ManagerWindowController: NSWindowController, NSToolbarDelegate, NSTo
                 model: self.model, screens: self.screens, artworkCache: self.artworkCache, previewVerticalOffset: 24)
             preview.showPreview(of: device, selectionCount: 1)
             preview.onViewScreen = { [weak self] in
-                guard let self, let device = self.model.inventory.first(where: { $0.id == device.id }) else { return }
+                guard let self, let device = self.model.inventory(for: device.id) else { return }
                 if self.model.needsHostPairing(device) {
                     self.deviceActions.pairDevice(device, in: self.screens.compactWindow(for: device.id))
                 } else {
@@ -147,7 +147,7 @@ final class ManagerWindowController: NSWindowController, NSToolbarDelegate, NSTo
         }
         screens.makeCompactDeviceMenu = { [weak self] device, window in
             let menu = NSMenu(title: "Device Actions")
-            guard let self, let current = self.model.inventory.first(where: { $0.id == device.id }) else { return menu }
+            guard let self, let current = self.model.inventory(for: device.id) else { return menu }
             self.deviceActions.populate(menu, devices: [current], window: window)
             return menu
         }

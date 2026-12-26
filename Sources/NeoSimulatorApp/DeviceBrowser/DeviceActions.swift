@@ -259,10 +259,9 @@ final class DeviceActions: NSObject {
 
     @objc private func unpairCompanion(_ sender: NSMenuItem) {
         guard let request = sender.representedObject as? CompanionUnpairRequest,
-            case .simulator(let device)? = model.inventory.first(where: { $0.id == request.identifier }),
-            let partner = device.pairedSimulators(in: model.inventory).first(where: {
-                $0.inventoryID == request.partner
-            }),
+            case .simulator(let device)? = model.inventory(for: request.identifier),
+            case .simulator(let partner)? = model.inventory(for: request.partner),
+            device.isPaired(with: partner),
             let watch = device.watchToUnpair(with: partner),
             model.canManage(.unpair, deviceIDs: [watch.inventoryID])
         else { return }
@@ -278,15 +277,12 @@ final class DeviceActions: NSObject {
     @objc func performPairingMenuAction(_ sender: NSMenuItem) {
         switch sender.representedObject as? SimulatorPairingMenu.Action {
         case .pair(let identifiers):
-            let devices = model.inventory.filter { identifiers.contains($0.id) }
-            guard model.supports(.pair, devices: devices),
-                  let phone = devices.compactMap({ if case .simulator(let device) = $0, device.productFamily == "iPhone" { device } else { nil } }).first,
-                  model.pairingCandidates(for: phone).contains(where: { identifiers.contains($0.inventoryID) }),
+            let devices = model.inventory(matching: identifiers)
+            guard model.canPairExistingSimulators(devices),
                   model.canManage(.pair, deviceIDs: identifiers) else { return }
             model.manage(.pair, devices: devices)
         case .newCompanion(let identifier):
-            guard let device = model.inventory.first(where: { $0.id == identifier }),
-                  case .simulator(let simulator) = device, model.canAddPairing(for: simulator),
+            guard case .simulator(let simulator)? = model.inventory(for: identifier), model.canAddPairing(for: simulator),
                   model.canManage(.pair, deviceIDs: [identifier]) else { return }
             onNewCompanion?(simulator)
         case nil: break
@@ -298,14 +294,14 @@ final class DeviceActions: NSObject {
 
     private func openDeviceWindow(from sender: NSMenuItem, asTab: Bool) {
         guard let request = sender.representedObject as? NavigationRequest,
-            let device = model.inventory.first(where: { $0.id == request.identifier })
+            let device = model.inventory(for: request.identifier)
         else { return }
         openDeviceWindow?(device, request.window ?? window, asTab)
     }
 
     @objc private func showInFinder(_ sender: NSMenuItem) {
         guard let identifier = sender.representedObject as? DeviceInventoryID,
-            let device = model.inventory.first(where: { $0.id == identifier })
+            let device = model.inventory(for: identifier)
         else { return }
         Task {
             do { try await showDeviceInFinder(device) } catch { model.onError?(error) }
@@ -319,21 +315,22 @@ final class DeviceActions: NSObject {
 
     @objc private func pairDeviceFromMenu(_ sender: NSMenuItem) {
         guard let request = sender.representedObject as? ManagementRequest,
-            let device = model.inventory.first(where: { request.identifiers == [$0.id] })
+            request.identifiers.count == 1, let identifier = request.identifiers.first,
+            let device = model.inventory(for: identifier)
         else { return }
         pairDevice(device, in: request.window)
     }
 
     @objc private func openDeviceFromMenu(_ sender: NSMenuItem) {
         guard let request = sender.representedObject as? NavigationRequest,
-            let device = model.inventory.first(where: { $0.id == request.identifier })
+            let device = model.inventory(for: request.identifier)
         else { return }
         model.toggleScreen(for: device, revealingInMainWindow: request.window == nil || request.window === window)
     }
 
     @objc private func stopScreenSharing(_ sender: NSMenuItem) {
         guard let identifier = sender.representedObject as? DeviceInventoryID,
-            let device = model.inventory.first(where: { $0.id == identifier })
+            let device = model.inventory(for: identifier)
         else { return }
         model.stopScreenSharing(for: device)
     }
@@ -346,7 +343,7 @@ final class DeviceActions: NSObject {
 
     @objc private func performManagement(_ sender: NSMenuItem) {
         guard let request = sender.representedObject as? ManagementRequest else { return }
-        let devices = model.inventory.filter { request.identifiers.contains($0.id) }
+        let devices = model.inventory(matching: request.identifiers)
         guard devices.count == request.identifiers.count, model.supports(request.action, devices: devices),
               model.canManage(request.action, deviceIDs: request.identifiers) else { return }
         switch request.action {
@@ -426,7 +423,7 @@ final class DeviceActions: NSObject {
             NotificationCenter.default.removeObserver(observer)
             guard response == .alertFirstButtonReturn, let self else { return }
             let name = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !name.isEmpty, let current = self.model.inventory.first(where: { $0.id == device.id }) else { return }
+            guard !name.isEmpty, let current = self.model.inventory(for: device.id) else { return }
             self.model.manage(cloning ? .clone(name) : .rename(name), devices: [current])
         }
     }
@@ -465,7 +462,7 @@ final class DeviceActions: NSObject {
         alert.beginSheetModal(for: window) { [weak self] response in
             guard response == .alertFirstButtonReturn, let self else { return }
             let identifiers = Set(devices.map(\.id))
-            let current = self.model.inventory.filter { identifiers.contains($0.id) }
+            let current = self.model.inventory(matching: identifiers)
             guard current.count == identifiers.count else { return }
             if case .unpairCompanion = action, !self.model.supports(action, devices: current) { return }
             self.model.manage(action, devices: current)

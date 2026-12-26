@@ -394,13 +394,14 @@ package struct SimulatorHostDevice: Sendable, Equatable {
 }
 
 extension SimulatorHostDevice {
+    package func isPaired(with candidate: SimulatorHostDevice) -> Bool {
+        candidate.identifier != identifier && candidate.deviceSetPath == deviceSetPath
+            && !candidate.pairIdentifiers.isDisjoint(with: pairIdentifiers)
+    }
+
     package func pairedSimulators(in inventory: [InventoryDevice]) -> [SimulatorHostDevice] {
         inventory.compactMap { item in
-            guard case .simulator(let candidate) = item,
-                candidate.identifier != identifier,
-                candidate.deviceSetPath == deviceSetPath,
-                !candidate.pairIdentifiers.isDisjoint(with: pairIdentifiers)
-            else { return nil }
+            guard case .simulator(let candidate) = item, isPaired(with: candidate) else { return nil }
             return candidate
         }.sorted {
             let order = $0.name.localizedStandardCompare($1.name)

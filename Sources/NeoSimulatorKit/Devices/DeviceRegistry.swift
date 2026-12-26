@@ -56,6 +56,13 @@ public final class DeviceRegistry {
     /// - Returns: The device's model, or `nil` if the registry has none.
     public func device(for id: DeviceInventoryID) -> DeviceModel? { entries[id]?.model }
 
+    /// A screen can have a model before the inventory lists it.
+    package func listedDevice(for id: DeviceInventoryID) -> DeviceModel? {
+        // Observe membership even on a miss so the first listing updates the caller.
+        let listed = devices
+        return entries[id]?.index.map { listed[$0] }
+    }
+
     /// The requested devices that the inventory lists, in inventory order.
     package func listedDevices(matching identifiers: Set<DeviceInventoryID>) -> [DeviceModel] {
         let listed = devices

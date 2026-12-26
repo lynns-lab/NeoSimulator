@@ -160,7 +160,7 @@ package final class DeviceScreens {
     package var nativeCanvasDeviceIdentifiers: Set<UUID> {
         Set(
             allScreens.filter(\.usesNativeCanvas).compactMap { screen in
-            guard case .simulator(let simulator) = model.inventory.first(where: { $0.id == screen.id }) else { return nil }
+            guard case .simulator(let simulator) = model.inventory(for: screen.id) else { return nil }
             return simulator.coreDevice.flatMap { UUID(uuidString: $0.identifier) }
         })
     }
@@ -369,10 +369,10 @@ package final class DeviceScreens {
                 || (choice == nil && HostPreferences.defaults.bool(forKey: HostPreferences.detachOnWindowClose))
             self.model.closeDevice(device.inventoryID, keepingDeviceRunning: keepRunning, after: finishing)
         }, restart: { [weak self] device, erasing in
-            guard let self, let current = self.model.inventory.first(where: { $0.id == device.inventoryID }) else { return }
+            guard let self, let current = self.model.inventory(for: device.inventoryID) else { return }
             self.model.manage(erasing ? .erase : .restart, devices: [current])
         }, shutDown: { [weak self] device in
-            guard let self, let current = self.model.inventory.first(where: { $0.id == device.inventoryID }) else { return }
+            guard let self, let current = self.model.inventory(for: device.inventoryID) else { return }
             self.model.manage(.shutdown, devices: [current])
         })
         let created = try await SimulatorContext.load(xcodeURL: sourceURL, configuration: configuration)
@@ -617,7 +617,7 @@ package final class DeviceScreens {
     private func updateRemoteScreens() {
         if model.isRemoteInventoryComplete {
             for controller in remoteControllers {
-                controller.updateInventory(model.inventory.first { $0.id == .coreDevice(controller.device.identifier) })
+                controller.updateInventory(model.inventory(for: .coreDevice(controller.device.identifier)))
             }
         }
         let host = model.status?.host

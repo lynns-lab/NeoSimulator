@@ -123,6 +123,15 @@ package final class SimulatorManagerModel {
     package private(set) var status: SimulatorHostStatus?
     /// The devices the registry lists, as the inventory last described them.
     package var inventory: [InventoryDevice] { registry.devices.map(\.inventory) }
+
+    package func inventory(for identifier: DeviceInventoryID) -> InventoryDevice? {
+        registry.listedDevice(for: identifier)?.inventory
+    }
+
+    package func inventory(matching identifiers: Set<DeviceInventoryID>) -> [InventoryDevice] {
+        registry.listedDevices(matching: identifiers).map(\.inventory)
+    }
+
     /// DeviceKit's sidebar Active values in this process; a device without one is unknown.
     package private(set) var activeStates = DeviceActiveStates()
     package var devices: [SimulatorHostDevice] {
@@ -438,7 +447,7 @@ package final class SimulatorManagerModel {
             if revealingInMainWindow { onDeviceOpenRequested?(device.id) }
             perform("Opening device screen…", device: device.id) {
                 guard !self.managingDeviceIDs.contains(device.id),
-                      case .remote(let current)? = self.inventory.first(where: { $0.id == device.id }) else { return }
+                      case .remote(let current)? = self.inventory(for: device.id) else { return }
                 try await self.onOpenRemoteDevice?(current)
             }
         }
@@ -478,7 +487,7 @@ package final class SimulatorManagerModel {
     private func observeDevicePosture(for identifier: DeviceInventoryID) {
         guard !stopping, !isBusy, !managingDeviceIDs.contains(identifier),
               postureStops[identifier] == nil, devicePostures[identifier] == nil,
-              let device = inventory.first(where: { $0.id == identifier }),
+              let device = inventory(for: identifier),
               DevicePostureModel.canInspect(capabilities: device.capabilities) else { return }
         let posture = makeDevicePosture(identifier)
         devicePostures[identifier] = posture
@@ -529,9 +538,9 @@ package final class SimulatorManagerModel {
     }
 
     package func activePairedDevice(for identifier: DeviceInventoryID) -> SimulatorHostDevice? {
-        guard case .simulator(let device)? = inventory.first(where: { $0.id == identifier }),
+        guard case .simulator(let device)? = inventory(for: identifier),
               device.state == .booted, let pairedID = device.activePairedDeviceID,
-              case .simulator(let paired)? = inventory.first(where: { $0.id == pairedID }) else { return nil }
+              case .simulator(let paired)? = inventory(for: pairedID) else { return nil }
         return paired
     }
 
@@ -545,16 +554,25 @@ package final class SimulatorManagerModel {
             (device.productFamily == "Apple Watch" && device.pairIdentifiers.isEmpty))
     }
 
-    /// Device Hub pairs opposite roles exposed by CoreDevice; a Watch can have only one phone.
+    private func supportsCompanionPairing(_ device: SimulatorHostDevice) -> Bool {
+        canAddPairing(for: device) && device.capabilities.contains("com.apple.coredevice.feature.companiondevicepairing")
+    }
+
+    /// Device Hub pairs opposite roles exposed by CoreDevice. A Watch can have only one phone.
     package func pairingCandidates(for device: SimulatorHostDevice) -> [SimulatorHostDevice] {
-        let feature = "com.apple.coredevice.feature.companiondevicepairing"
-        guard canAddPairing(for: device), device.capabilities.contains(feature) else { return [] }
-        let family = device.productFamily == "iPhone" ? "Apple Watch" : "iPhone"
+        guard supportsCompanionPairing(device) else { return [] }
         return devices.filter { candidate in
-            candidate.productFamily == family && candidate.deviceSetPath == device.deviceSetPath
-                && (candidate.productFamily != "Apple Watch" || candidate.pairIdentifiers.isEmpty)
-                && candidate.capabilities.contains(feature)
+            candidate.productFamily != device.productFamily && candidate.deviceSetPath == device.deviceSetPath
+                && supportsCompanionPairing(candidate)
         }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    }
+
+    package func canPairExistingSimulators(_ devices: [InventoryDevice]) -> Bool {
+        guard supports(.pair, devices: devices) else { return false }
+        return devices.allSatisfy {
+            guard case .simulator(let device) = $0 else { return false }
+            return supportsCompanionPairing(device)
+        }
     }
 
     package func createSimulator(named name: String, deviceType: String, runtime: String,
@@ -759,7 +777,7 @@ package final class SimulatorManagerModel {
     /// Whether the Apps inspector's installer can accept applications for the device now.
     package func canInstallApplications(on identifier: DeviceInventoryID) -> Bool {
         guard !stopping, !managingDeviceIDs.contains(identifier) else { return false }
-        return inventory.first { $0.id == identifier }?.canInstallApplications == true
+        return inventory(for: identifier)?.canInstallApplications == true
     }
 
     /// Installs applications requested outside the inspector, such as by a screen drop.
@@ -1008,8 +1026,8 @@ package final class SimulatorManagerModel {
     }
 
     package func setDeviceSetting(_ setting: DeviceSettingChange, for identifier: DeviceInventoryID) {
-        guard !stopping, !managingDeviceIDs.contains(identifier), inventory.contains(where: { $0.id == identifier }),
-              let device = registry.device(for: identifier) else { return }
+        guard !stopping, !managingDeviceIDs.contains(identifier),
+              let device = registry.listedDevice(for: identifier) else { return }
         do {
             let write = try device.settings.accept(setting, after: hold(of: identifier, waitsForAttach: setting.waitsForScreenAttach))
             track(write, activity: "Updating device settings…", on: identifier)
@@ -1017,11 +1035,11 @@ package final class SimulatorManagerModel {
     }
 
     package func setBackgroundServices(_ targets: [SimulatorBackgroundServiceTarget], enabled: Bool, for identifier: DeviceInventoryID) {
-        guard !stopping, !managingDeviceIDs.contains(identifier), let device = inventory.first(where: { $0.id == identifier }),
-              let model = registry.device(for: identifier) else { return }
+        guard !stopping, !managingDeviceIDs.contains(identifier),
+              let model = registry.listedDevice(for: identifier) else { return }
         do {
             try serviceProfiles.record(targets, enabled: enabled, for: identifier,
-                productFamily: device.serviceProductFamily, currentConfiguration: model.backgroundServices.configuration)
+                productFamily: model.inventory.serviceProductFamily, currentConfiguration: model.backgroundServices.configuration)
             let write = try model.backgroundServices.accept(.services(targets, enabled: enabled), after: hold(of: identifier, waitsForAttach: false))
             track(write, activity: "Updating background services…", on: identifier)
         } catch { onError?(error) }
@@ -1033,7 +1051,7 @@ package final class SimulatorManagerModel {
 
     package func selectServiceProfile(_ selection: ServiceProfileSelection, for identifier: DeviceInventoryID) {
         guard !stopping, !managingDeviceIDs.contains(identifier),
-              let device = inventory.first(where: { $0.id == identifier }), case .simulator = device else { return }
+              let device = inventory(for: identifier), case .simulator = device else { return }
         do {
             try serviceProfiles.assign(selection, to: identifier)
             enqueueServiceConfiguration(for: device)
@@ -1042,7 +1060,7 @@ package final class SimulatorManagerModel {
 
     package func revertServiceProfile(for identifier: DeviceInventoryID) {
         guard !stopping, !managingDeviceIDs.contains(identifier),
-              let device = inventory.first(where: { $0.id == identifier }) else { return }
+              let device = inventory(for: identifier) else { return }
         do {
             try serviceProfiles.assign(serviceProfiles.selection(for: identifier), to: identifier)
             enqueueServiceConfiguration(for: device)
@@ -1091,9 +1109,9 @@ package final class SimulatorManagerModel {
     /// wait for another edit, boot, or explicit retry rather than retrying automatically.
     private func applyPendingServiceProfiles() {
         guard !stopping else { return }
-        let listed = Set(inventory.map(\.id))
-        pendingServiceProfiles = pendingServiceProfiles.filter { listed.contains($0.key) }
-        for device in inventory where device.canInspectBackgroundServices && !managingDeviceIDs.contains(device.id) {
+        pendingServiceProfiles = pendingServiceProfiles.filter { registry.listedDevice(for: $0.key) != nil }
+        let pending = bootTracker.unappliedBoots.union(pendingServiceProfiles.keys)
+        for device in inventory(matching: pending) where device.canInspectBackgroundServices && !managingDeviceIDs.contains(device.id) {
             let booted = bootTracker.unappliedBoots.remove(device.id) != nil
             let edited = pendingServiceProfiles.removeValue(forKey: device.id) != nil
             if booted || edited { enqueueServiceConfiguration(for: device, automatically: true) }
@@ -1378,8 +1396,9 @@ package final class SimulatorManagerModel {
 
     /// Whether admitting `operation` now would only attach the screen of its running device.
     private func attachesOnAdmission(_ operation: PendingOperation) -> Bool {
-        guard operation.attachesRunningDevice, let request = operation.openDevice else { return false }
-        return devices.contains { $0.inventoryID == request.deviceID && $0.state == .booted }
+        guard operation.attachesRunningDevice, let request = operation.openDevice,
+              case .simulator(let device)? = inventory(for: request.deviceID) else { return false }
+        return device.isAvailable && device.state == .booted
     }
 
     private func resumeOperations() {

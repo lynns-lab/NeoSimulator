@@ -65,7 +65,7 @@ package final class DeviceScreen {
     private func updateCanvasControls() {
         let posture = model.devicePostures[id]
         let enabled = canControlDevice && !model.managingDeviceIDs.contains(id)
-        let inventory = model.inventory.first { $0.id == id }
+        let inventory = model.inventory(for: id)
         canvasControls.setScreenshotDevice(screenshotTarget(for: inventory)) { [weak screens] error in
             screens?.onError?(error)
         }
