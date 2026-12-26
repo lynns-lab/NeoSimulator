@@ -1614,8 +1614,12 @@ package final class DeviceWindowController: NSWindowController, DevicePresentati
         if let visible = window.screen?.visibleFrame, visible.maxY < frame.maxY {
             frame.origin.y = visible.maxY - frame.height
         }
+        applyFrame(frame)
+    }
+
+    private func applyFrame(_ frame: NSRect) {
         isSizingWindow = true
-        window.setFrame(frame, display: true)
+        window?.setFrame(frame, display: true)
         isSizingWindow = false
     }
 
@@ -1744,15 +1748,15 @@ package final class DeviceWindowController: NSWindowController, DevicePresentati
         updateHeaderShape()
         bezelChanged()
         guard let geometry else { return }
-        if session.isResizingApp {
-            displays.full(for: session.primaryDisplay).setRenderScale(geometry.scale)
-            resizeDisplay()
-            window?.setFrameOrigin(geometry.frame.origin)
-        } else if preservesPreviewFrame {
-            setFrame(geometry.frame)
+        if preservesPreviewFrame && !session.isResizingApp {
+            // Restore on the original screen before constraining the frame to a visible area.
+            applyFrame(geometry.frame)
             resizeDisplay()
         } else {
-            showDisplay(at: geometry.scale)
+            if session.isResizingApp {
+                displays.full(for: session.primaryDisplay).setRenderScale(geometry.scale)
+                resizeDisplay()
+            } else { showDisplay(at: geometry.scale) }
             window?.setFrameOrigin(geometry.frame.origin)
         }
         // The screen the window was on may be gone, and the screen changes
