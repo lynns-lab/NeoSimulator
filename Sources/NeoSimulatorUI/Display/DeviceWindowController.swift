@@ -406,6 +406,8 @@ package final class DeviceWindowController: NSWindowController, DevicePresentati
         guard !closed else { return }
         if hasPresentedCompactWindow, content.superview === compactContainer, let window {
             presentCompactWindow(window)
+            // Adding a tab can reduce the viewport without a window resize notification.
+            if !content.isSizedToDisplay || display.renderScale > canvasFitScale { resizeDisplay() }
             readInitialOrientation()
             return
         }

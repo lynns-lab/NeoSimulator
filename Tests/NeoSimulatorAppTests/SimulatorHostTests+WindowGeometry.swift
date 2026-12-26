@@ -603,6 +603,27 @@ extension SimulatorHostTests {
         #expect(display.renderScale == scale)
     }
 
+    @Test func aConnectedSimulatorFitsUnderTheTabBar() throws {
+        _ = NSApplication.shared
+        let display = TestDisplay()
+        display.naturalSize = NSSize(width: 320, height: 500)
+        let controller = try makeController(display, features: [])
+        defer { controller.invalidate() }
+        controller.showCompactWindow()
+        let window = try #require(controller.window)
+        let anchor = previewWindow()
+        defer { anchor.close() }
+        anchor.setFrame(window.frame, display: true)
+        anchor.orderFront(nil)
+        anchor.addTabbedWindow(window, ordered: .above)
+        window.makeKeyAndOrderFront(nil)
+        let frame = window.frame
+        controller.showCompactWindow()
+        let content = try #require(controller.presentationViewController.view as? any DisplayContentView)
+        #expect(display.size(for: display.renderScale).height <= content.availableDisplaySize.height + 1)
+        #expect(window.frame == frame)
+    }
+
     @Test func anUntouchedPreviewRestoresTheSavedWindowGeometry() throws {
         _ = NSApplication.shared
         let display = TestDisplay()
