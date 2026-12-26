@@ -41,7 +41,8 @@ package enum CoreDeviceFeatureAnswer<Record> {
 @MainActor
 package final class CoreDeviceRecordDiscovery<Source: CoreDeviceRecordSource> {
     private let source: Source
-    private var waiters: [Int: AsyncStream<Void>.Continuation] = [:]
+    private typealias Changes = AsyncThrowingStream<Void, any Error>
+    private var waiters: [Int: Changes.Continuation] = [:]
     private var nextWaiter = 0
     private var inventoryFollower: Task<Void, Never>?
     private var hasInventory = false
@@ -74,6 +75,76 @@ package final class CoreDeviceRecordDiscovery<Source: CoreDeviceRecordSource> {
         }
     }
 
+    /// Reads the current snapshot whenever the live record changes. A delayed or disconnected record
+    /// reports nil without ending observation. Multiple changes during a check need one more snapshot.
+    package func followConnected<Value>(reportingUnavailableAfter delay: Duration,
+                                        snapshot: @escaping @MainActor (Source.Record) async throws -> Value?,
+                                        update: @escaping @MainActor (Value?) -> Void) async throws {
+        try await withChanges { changes, continuation in
+            @MainActor func deadline() -> Task<Void, any Error> {
+                Task {
+                    try await Task.sleep(for: delay)
+                    try Task.checkCancellation()
+                    update(nil)
+                }
+            }
+
+            var delayed: Task<Void, any Error>? = deadline()
+            var checking: Task<Void, Never>?
+            var generation: Int?
+            var recheck = false
+            defer { checking?.cancel(); delayed?.cancel() }
+            for try await _ in changes {
+                try Task.checkCancellation()
+                if let failure { throw failure }
+                if delayed == nil { delayed = deadline() }
+                if checking != nil, generation == listGeneration {
+                    recheck = true
+                    continue
+                }
+                checking?.cancel()
+                generation = listGeneration
+                recheck = false
+                checking = Task { [listGeneration] in
+                    defer {
+                        if isCurrent(listGeneration) {
+                            checking = nil
+                            if recheck { continuation.yield() }
+                        }
+                    }
+                    do {
+                        if latest == nil {
+                            let record = try await source.record()
+                            try Task.checkCancellation()
+                            guard isCurrent(listGeneration) else { return }
+                            latest = record
+                            try followChanges()
+                        }
+                        let value: Value?
+                        if let record = latest, try await record.isConnected() {
+                            try Task.checkCancellation()
+                            guard isCurrent(listGeneration) else { return }
+                            value = try await snapshot(record)
+                        } else {
+                            value = nil
+                        }
+                        try Task.checkCancellation()
+                        // Changes schedule a recheck, but the current record’s snapshot is usable now.
+                        guard isCurrent(listGeneration) else { return }
+                        delayed?.cancel()
+                        delayed = nil
+                        update(value)
+                    } catch {
+                        if !Task.isCancelled && isCurrent(listGeneration) && !recheck {
+                            continuation.finish(throwing: error)
+                        }
+                    }
+                }
+            }
+            throw CancellationError()
+        }
+    }
+
     /// Waits for the simulator's record whatever it says, until `limit`.
     package func record(limit: Duration) async throws -> Source.Record {
         // A CoreDevice read may outlive the screen. Both the deadline and the caller can end the wait for it.
@@ -102,9 +173,20 @@ package final class CoreDeviceRecordDiscovery<Source: CoreDeviceRecordSource> {
     }
 
     private func wait<Value>(_ decide: @MainActor (Source.Record) async throws -> Value?) async throws -> Value {
+        try await withChanges { changes, _ in
+            for try await _ in changes {
+                if let failure { throw failure }
+                if let value = try await read(decide) { return value }
+                try followChanges()
+            }
+            throw CancellationError()
+        }
+    }
+
+    private func withChanges<Value>(_ body: @MainActor (Changes, Changes.Continuation) async throws -> Value) async throws -> Value {
         try Task.checkCancellation()
         guard !stopped else { throw CancellationError() }
-        let (changes, continuation) = AsyncStream.makeStream(of: Void.self, bufferingPolicy: .bufferingNewest(1))
+        let (changes, continuation) = Changes.makeStream(bufferingPolicy: .bufferingNewest(1))
         let waiter = nextWaiter
         nextWaiter += 1
         waiters[waiter] = continuation
@@ -119,12 +201,7 @@ package final class CoreDeviceRecordDiscovery<Source: CoreDeviceRecordSource> {
         try followChanges()
         if hasInventory { continuation.yield() }
         if let failure { throw failure }
-        for await _ in changes {
-            if let failure { throw failure }
-            if let value = try await read(decide) { return value }
-            try followChanges()
-        }
-        throw CancellationError()
+        return try await body(changes, continuation)
     }
 
     private func read<Value>(_ decide: @MainActor (Source.Record) async throws -> Value?) async throws -> Value? {

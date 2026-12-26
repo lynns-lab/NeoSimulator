@@ -84,19 +84,48 @@ package final class SimulatorScreenThumbnail: DeviceThumbnailSource {
     private struct Screen {
         let object: AnyObject
         let registration: NativeSwiftValue
+        let chrome: DeviceThumbnailChromeRenderer?
+    }
+
+    enum PanelSelection: Equatable {
+        case simulatorKit, waitingForDisplayInfo, active(UInt32)
+
+        static func builtInDisplay(in states: [CoreDeviceDisplayGeometry.DisplayState]) -> Self {
+            let panels = states.filter(\.isBuiltIn)
+            guard let index = CoreDeviceDisplayGeometry.DisplayState.shownIndex(among: panels) else { return .simulatorKit }
+            return .active(panels[index].identifier)
+        }
+
+        // While the active panel is unknown or still registering, keep the previous thumbnail.
+        func candidates(_ identifiers: some Collection<UInt32>, reporting: UInt32?) -> [UInt32]? {
+            switch self {
+            case .waitingForDisplayInfo: return nil
+            case .active(let identifier): return identifiers.contains(identifier) ? [identifier] : nil
+            case .simulatorKit:
+                guard !identifiers.isEmpty else { return nil }
+                return identifiers.sorted {
+                    if $1 == reporting { return false }
+                    if $0 == reporting { return true }
+                    return $0 < $1
+                }
+            }
+        }
     }
 
     private let runtime: SimulatorPresentationRuntime
     private var lease: SimulatorDeviceLease?
     private let bindings: Bindings
     private var adapter: AnyObject?
-    private var chromeRenderer: DeviceThumbnailChromeRenderer?
+    private var panelChanges: Task<Void, Never>?
+    private var selection = PanelSelection.simulatorKit
+    private var reportingScreen: UInt32?
     private let screenCornerRadius: CGFloat
     private var adapterRegistration: AnyObject?
     private var screens: [UInt32: Screen] = [:]
-    private var updates: Task<Void, Never>?
-    private let stream: AsyncStream<UInt32?>
-    private let continuation: AsyncStream<UInt32?>.Continuation
+    private let changes = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+    private let frames = AsyncStream<UInt32>.makeStream(bufferingPolicy: .bufferingNewest(1))
+    private var screenUpdates: Task<Void, Never>?
+    private var frameUpdates: Task<Void, Never>?
     private var onFrame: ((DeviceThumbnailFrame?) -> Void)?
     private var onFailure: ((any Error) -> Void)?
 
@@ -120,14 +149,8 @@ package final class SimulatorScreenThumbnail: DeviceThumbnailSource {
             try runtime.display.screenAdapter.adapter(of: client.handle.object)
         })
         let bindings = try await Bindings()
-        let chromeRenderer: DeviceThumbnailChromeRenderer?
-        if let identifier = client.chromeIdentifier {
-            chromeRenderer = try await DeviceThumbnailChromeRenderer(identifier: identifier,
-                maskURL: client.record.framebufferMaskURL, context: client.serviceContext)
-        } else { chromeRenderer = nil }
         try Task.checkCancellation()
         let thumbnail = SimulatorScreenThumbnail(runtime: runtime, lease: lease, adapter: adapter, bindings: bindings,
-                                                 chromeRenderer: chromeRenderer,
                                                  onFrame: onFrame, onFailure: onFailure)
         try await thumbnail.start()
         return thumbnail
@@ -145,86 +168,169 @@ package final class SimulatorScreenThumbnail: DeviceThumbnailSource {
     }
 
     private init(runtime: SimulatorPresentationRuntime, lease: SimulatorDeviceLease, adapter: AnyObject, bindings: Bindings,
-                 chromeRenderer: DeviceThumbnailChromeRenderer?,
                  onFrame: @escaping (DeviceThumbnailFrame?) -> Void, onFailure: @escaping (any Error) -> Void) {
         self.runtime = runtime
         self.lease = lease
         screenCornerRadius = lease.device.screenCornerRadius
         self.adapter = adapter
         self.bindings = bindings
-        self.chromeRenderer = chromeRenderer
         self.onFrame = onFrame
         self.onFailure = onFailure
-        let (stream, continuation) = AsyncStream<UInt32?>.makeStream(bufferingPolicy: .bufferingNewest(1))
-        self.stream = stream
-        self.continuation = continuation
     }
 
     private func start() async throws {
         guard let adapter, let lease else { throw CancellationError() }
-        let continuation = continuation
-        let handler = try SimulatorDisplayInterface.AdapterEventHandler { _ in continuation.yield(nil) }
+        let (events, notify) = changes
+        let handler = try SimulatorDisplayInterface.AdapterEventHandler { _ in notify.yield() }
         adapterRegistration = try await runtime.display.registerEvents(
             of: adapter, queue: Self.reports, on: lease.device.screenChannel, handler: handler)
         try await refreshScreens()
-        let stream = stream
-        updates = Task(priority: .utility) { [weak self] in
+        try publishFrame()
+        // A burst of frames must neither displace a connection event nor delay a panel switch.
+        screenUpdates = Task(priority: .utility) { [weak self] in
+            for await _ in events {
+                guard !Task.isCancelled else { return }
+                do {
+                    try await self?.refreshScreens()
+                    try self?.publishFrame()
+                } catch is CancellationError { return }
+                catch { self?.onFailure?(error); self?.stop(); return }
+            }
+        }
+        let stream = frames.stream
+        frameUpdates = Task(priority: .utility) { [weak self] in
             for await identifier in stream {
                 guard !Task.isCancelled else { return }
                 do {
-                    // An adapter change can be coalesced with a later frame notification.
-                    try await self?.refreshScreens()
-                    try self?.publishFrame(preferred: identifier)
-                    // Coalesce incoming frames instead of putting a task for each frame on the main actor.
+                    self?.reportingScreen = identifier
+                    try self?.publishFrame()
                     try await Task.sleep(for: .milliseconds(200))
                 } catch is CancellationError { return }
                 catch { self?.onFailure?(error); self?.stop(); return }
             }
         }
-        continuation.yield(nil)
     }
 
     isolated deinit { stop() }
 
     package func stop() {
-        updates?.cancel()
-        updates = nil
-        continuation.finish()
+        screenUpdates?.cancel()
+        screenUpdates = nil
+        frameUpdates?.cancel()
+        frameUpdates = nil
+        changes.continuation.finish()
+        frames.continuation.finish()
         screens.removeAll()
         adapterRegistration = nil
         adapter = nil
-        chromeRenderer = nil
+        panelChanges?.cancel()
+        panelChanges = nil
         lease = nil
         onFrame = nil
         onFailure = nil
     }
 
     private func refreshScreens() async throws {
-        guard let adapter, let channel = lease?.device.screenChannel else { return }
+        guard let adapter, let device = lease?.device else { return }
+        let channel = device.screenChannel
         let values = try unsafe runtime.display.adapterScreens.unsafeInvoke(on: adapter)
+        let hadScreens = !screens.isEmpty
         screens = screens.filter { values[$0.key] != nil }
+        if let reportingScreen, values[reportingScreen] == nil { self.reportingScreen = nil }
         for (identifier, value) in values where screens[identifier] == nil {
             let screen = try value.withCopy { $0 as AnyObject }
             let properties = try unsafe runtime.display.screenProperties.unsafeInvoke(on: screen)
             // Only the device's own panels, not app-resizing or external displays.
             guard try runtime.display.screenMessages.send("screenType", to: properties, as: UInt64.self) == 0 else { continue }
-            let continuation = continuation
+            let continuation = frames.continuation
             let handler = try SimulatorDisplayInterface.ScreenEventHandler { _, _ in continuation.yield(identifier) }
             let registration = try await runtime.display.registerEvents(
                 of: screen, types: bindings.events, queue: Self.reports, on: channel, handler: handler)
             // Stopping meanwhile ends what this registered.
             guard self.adapter != nil else { return }
-            screens[identifier] = Screen(object: screen, registration: registration)
+            let messages = runtime.display.screenMessages
+            let chromeID = try messages.send("chromeIdentifier", to: properties, as: String?.self) ?? device.chromeIdentifier
+            let chrome: DeviceThumbnailChromeRenderer?
+            if let chromeID {
+                let mask = try messages.send("maskPDF", to: properties, as: NSURL?.self) as URL?
+                let deviceMask = chromeID == device.chromeIdentifier ? device.record.framebufferMaskURL : nil
+                chrome = try await DeviceThumbnailChromeRenderer(identifier: chromeID,
+                    maskURL: mask ?? deviceMask, context: device.serviceContext)
+            } else { chrome = nil }
+            guard self.adapter != nil else { return }
+            screens[identifier] = Screen(object: screen, registration: registration, chrome: chrome)
+        }
+        // An initially empty adapter is still registering. Losing the last screen ends the live frame.
+        if hadScreens && screens.isEmpty {
+            onFrame?(nil)
+            return
+        }
+        // The cover can register before the inner screen. Keep following through those partial lists.
+        // CoreDevice's UDIDs refer only to the default device set.
+        if panelChanges == nil, device.deviceSetPath == nil,
+           device.deviceTypeIdentifier == NativeInputPlan.duoDeviceType || screens.count > 1 {
+            startFollowingPanels(of: device.identifier)
         }
     }
 
-    private func publishFrame(preferred: UInt32?) throws {
-        let ordered = screens.sorted { lhs, rhs in
-            if lhs.key == preferred { return true }
-            if rhs.key == preferred { return false }
-            return lhs.key < rhs.key
+    private func startFollowingPanels(of identifier: String) {
+        let source = CoreDeviceSimulatorRecordSource(simulatorUDID: identifier)
+        selection = .waitingForDisplayInfo
+        panelChanges = Task { [weak self] in
+            var bindings: CoreDeviceDisplayGeometry.PanelBindings?
+            await Self.followPanels(source: source, snapshot: { remote in
+                let panels: CoreDeviceDisplayGeometry.PanelBindings
+                if let bindings {
+                    panels = bindings
+                } else {
+                    panels = try await remote.runtime.prepare { runtime in
+                        try await CoreDeviceDisplayGeometry.PanelBindings(runtime: runtime)
+                    }
+                    bindings = panels
+                }
+                // Simulator records publish displayInfo as the guest boots and when it folds.
+                guard let info = try panels.currentInfo(of: remote) else { return nil }
+                let displays = try unsafe panels.displays.unsafeInvoke(on: info)
+                return .builtInDisplay(in: try panels.states(of: displays))
+            }, select: { self?.select($0) })
         }
-        for (_, screen) in ordered {
+    }
+
+    private func select(_ panel: PanelSelection) {
+        guard !Task.isCancelled, panel != selection else { return }
+        selection = panel
+        changes.continuation.yield()
+    }
+
+    // Both of a Duo's built-in screens can stay powered and send events while one displays black.
+    static func followPanels<Source: CoreDeviceRecordSource>(
+        source: Source, snapshot: @escaping @MainActor (Source.Record) async throws -> PanelSelection?,
+        select: @escaping @MainActor (PanelSelection) -> Void,
+        waitToRetry: @MainActor (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
+    ) async {
+        let discovery = CoreDeviceRecordDiscovery(source: source)
+        var retrySeconds = 1
+        while !Task.isCancelled {
+            do {
+                try await discovery.followConnected(reportingUnavailableAfter: .seconds(1), snapshot: snapshot) {
+                    select($0 ?? .simulatorKit)
+                }
+            } catch {
+                guard !Task.isCancelled else { return }
+                // Keep SimulatorKit running while CoreDevice restores its notification streams.
+                select(.simulatorKit)
+                hostLog("Could not observe the simulator's active display: \(error.localizedDescription)")
+                do { try await waitToRetry(.seconds(retrySeconds)) } catch { return }
+                retrySeconds = min(30, retrySeconds * 2)
+            }
+        }
+    }
+
+    private func publishFrame() throws {
+        // A delayed CoreDevice response can switch to SimulatorKit between frame reports.
+        guard let candidates = selection.candidates(screens.keys, reporting: reportingScreen) else { return }
+        for identifier in candidates {
+            guard let screen = screens[identifier] else { continue }
             let properties = try unsafe runtime.display.screenProperties.unsafeInvoke(on: screen.object)
             let messages = runtime.display.screenMessages
             guard try messages.send("powerState", to: properties, as: Int32.self) == 1,
@@ -233,7 +339,7 @@ package final class SimulatorScreenThumbnail: DeviceThumbnailSource {
             let orientation = try messages.send("uiOrientation", to: properties, as: UInt32.self)
             let angle = SimScreenUIOrientation.displayAngle(orientation) * .pi / 180
             let scale = try unsafe runtime.display.screenScale.unsafeInvoke(on: screen.object)
-            let chrome = try chromeRenderer?.chrome(
+            let chrome = try screen.chrome?.chrome(
                 displaySize: CGSize(width: CGFloat(surface.width) / scale, height: CGFloat(surface.height) / scale),
                 cornerRadius: screenCornerRadius)
             onFrame?(DeviceThumbnailFrame(surface: surface, rotation: angle, chrome: chrome))

@@ -9,10 +9,10 @@ import SwiftUI
 /// Reads the same normalized display orientation used by DeviceKit's display and HID owners.
 @MainActor
 package final class CoreDeviceDisplayGeometry {
-    package struct Bindings {
+    // Selecting a panel needs CoreDevice's display list, independently of DeviceKit's presentation geometry.
+    struct PanelBindings {
         let abis: [NativeSwiftType: NativeType]
         let readDeviceInfo: NativeSwiftMethod<() -> NativeSwiftValue>
-        let readInitialDisplayInfo: NativeSwiftMethod<() async throws -> NativeSwiftValue>
         let readDisplayInfo: NativeSwiftMethod<() -> NativeSwiftValue?>
         let displays: NativeSwiftMethod<() -> [NativeSwiftValue]>
         let orientation: NativeSwiftMethod<() -> NativeSwiftValue?>
@@ -22,13 +22,8 @@ package final class CoreDeviceDisplayGeometry {
         let type: NativeSwiftMethod<() -> NativeSwiftValue>
         let uniqueID: NativeSwiftMethod<() -> String?>
         let identifier: NativeSwiftMethod<() -> UInt32>
-        let makeDisplay: NativeSwiftFunction<(NativeSwiftValue, NativeSwiftValue?) -> NativeSwiftValue>
-        let normalizedOrientation: NativeSwiftMethod<() -> Measurement<UnitAngle>>
-        let displaySize: NativeSwiftMethod<() -> NativeSwiftValue>
-        let pointSize: NativeSwiftMethod<() -> CGSize>
-        let pixelSize: NativeSwiftMethod<() -> CGSize>
 
-        package init(runtime: ABIRuntime) async throws {
+        init(runtime: ABIRuntime) async throws {
             let device = try await runtime.resolve(.swift(.type("CoreDevice.RemoteDevice")))
             readDeviceInfo = try await device.resolve(.swift(.getter("deviceInfo", as: (() -> NativeSwiftValue).self)))
             let info = try await runtime.resolve(.swift(.type("CoreDeviceProtocols.DeviceInfo")))
@@ -36,19 +31,10 @@ package final class CoreDeviceDisplayGeometry {
             let display = try await runtime.resolve(.swift(.type("CoreDevice.Display")))
             let displayType = try await runtime.resolve(.swift(.type("CoreDevice.Display.DisplayType")))
             let orientationInfo = try await runtime.resolve(.swift(.type("CoreDevice.OrientationInfo")))
-            let normalized = try await runtime.resolve(.swift(.type("DeviceKit.DisplayInfo")))
-            let size = try await runtime.resolve(.swift(.type("DeviceKit.DisplaySize")))
-            let angle = try await runtime.resolve(.swift(.type("Foundation.Measurement", genericArguments: [.type(UnitAngle.self)])))
-            // DeviceKit and CoreDevice's display structs and Foundation's Measurement are resilient values;
-            // their exported getters and initializer use indirect storage across the framework boundary.
-            // Metadata shows this for each receiver except DisplaySize, whose CGSize field alone can explain
-            // its addressable-for-dependencies bit.
             let abis = try Dictionary(
-                uniqueKeysWithValues: [displayInfo, display, displayType, orientationInfo, normalized, size, angle]
+                uniqueKeysWithValues: [displayInfo, display, displayType, orientationInfo]
                 .map { ($0, try NativeType.opaque(named: $0.name)) })
             self.abis = abis
-            readInitialDisplayInfo = try await device.resolve(.swift(.getter("displayInfo",
-                as: (() async throws -> NativeSwiftValue).self, valueABIs: abis)))
             readDisplayInfo = try await info.resolve(.swift(.getter("displayInfo", as: (() -> NativeSwiftValue?).self, valueABIs: abis)))
             displays = try await displayInfo.resolve(.swift(.getter("displays", as: (() -> [NativeSwiftValue]).self, valueABIs: abis)))
             orientation = try await displayInfo.resolve(.swift(.getter("orientation", as: (() -> NativeSwiftValue?).self, valueABIs: abis)))
@@ -58,15 +44,12 @@ package final class CoreDeviceDisplayGeometry {
             type = try await display.resolve(.swift(.getter("type", as: (() -> NativeSwiftValue).self, valueABIs: abis)))
             uniqueID = try await display.resolve(.swift(.getter("uniqueId", as: (() -> String?).self, valueABIs: abis)))
             identifier = try await display.resolve(.swift(.getter("displayId", as: (() -> UInt32).self, valueABIs: abis)))
-            makeDisplay = try await normalized.resolve(.swift(.initializer("init(display:orientation:)",
-                as: ((NativeSwiftValue, NativeSwiftValue?) -> NativeSwiftValue).self, valueABIs: abis)))
-            normalizedOrientation = try await normalized.resolve(.swift(.getter("normalizedCurrentOrientation",
-                as: (() -> Measurement<UnitAngle>).self, valueABIs: abis)))
-            displaySize = try await normalized.resolve(.swift(.getter("displaySize", as: (() -> NativeSwiftValue).self, valueABIs: abis)))
-            pointSize = try await size.resolve(.swift(.getter("pointSize", as: (() -> CGSize).self,
-                valueABIs: abis, receiverABI: abis[size])))
-            pixelSize = try await size.resolve(.swift(.getter("pixelSize", as: (() -> CGSize).self,
-                valueABIs: abis, receiverABI: abis[size])))
+        }
+
+        @MainActor
+        func currentInfo(of remote: CoreDeviceRemoteScreenDevice) throws -> NativeSwiftValue? {
+            let info = try unsafe readDeviceInfo.unsafeInvoke(on: remote.object)
+            return try unsafe readDisplayInfo.unsafeInvoke(on: info)
         }
 
         /// The display that shows the device's screen, among those CoreDevice reports.
@@ -85,6 +68,44 @@ package final class CoreDeviceDisplayGeometry {
                     isExternal: try unsafe external.unsafeInvoke(on: $0),
                     isPrimary: try unsafe primary.unsafeInvoke(on: $0))
             }
+        }
+    }
+
+    package struct Bindings {
+        let abis: [NativeSwiftType: NativeType]
+        let panels: PanelBindings
+        let readInitialDisplayInfo: NativeSwiftMethod<() async throws -> NativeSwiftValue>
+        let makeDisplay: NativeSwiftFunction<(NativeSwiftValue, NativeSwiftValue?) -> NativeSwiftValue>
+        let normalizedOrientation: NativeSwiftMethod<() -> Measurement<UnitAngle>>
+        let displaySize: NativeSwiftMethod<() -> NativeSwiftValue>
+        let pointSize: NativeSwiftMethod<() -> CGSize>
+        let pixelSize: NativeSwiftMethod<() -> CGSize>
+
+        package init(runtime: ABIRuntime) async throws {
+            let panels = try await PanelBindings(runtime: runtime)
+            self.panels = panels
+            let device = try await runtime.resolve(.swift(.type("CoreDevice.RemoteDevice")))
+            readInitialDisplayInfo = try await device.resolve(.swift(.getter("displayInfo",
+                as: (() async throws -> NativeSwiftValue).self, valueABIs: panels.abis)))
+            let normalized = try await runtime.resolve(.swift(.type("DeviceKit.DisplayInfo")))
+            let size = try await runtime.resolve(.swift(.type("DeviceKit.DisplaySize")))
+            let angle = try await runtime.resolve(.swift(.type("Foundation.Measurement", genericArguments: [.type(UnitAngle.self)])))
+            // DeviceKit and CoreDevice's display structs and Foundation's Measurement are resilient values;
+            // their exported getters and initializer use indirect storage across the framework boundary.
+            // Metadata shows this for each receiver except DisplaySize, whose CGSize field alone can explain
+            // its addressable-for-dependencies bit.
+            var abis = panels.abis
+            for type in [normalized, size, angle] { abis[type] = try NativeType.opaque(named: type.name) }
+            self.abis = abis
+            makeDisplay = try await normalized.resolve(.swift(.initializer("init(display:orientation:)",
+                as: ((NativeSwiftValue, NativeSwiftValue?) -> NativeSwiftValue).self, valueABIs: abis)))
+            normalizedOrientation = try await normalized.resolve(.swift(.getter("normalizedCurrentOrientation",
+                as: (() -> Measurement<UnitAngle>).self, valueABIs: abis)))
+            displaySize = try await normalized.resolve(.swift(.getter("displaySize", as: (() -> NativeSwiftValue).self, valueABIs: abis)))
+            pointSize = try await size.resolve(.swift(.getter("pointSize", as: (() -> CGSize).self,
+                valueABIs: abis, receiverABI: abis[size])))
+            pixelSize = try await size.resolve(.swift(.getter("pixelSize", as: (() -> CGSize).self,
+                valueABIs: abis, receiverABI: abis[size])))
         }
     }
 
@@ -181,9 +202,8 @@ package final class CoreDeviceDisplayGeometry {
     private func reportDisplay() {
         guard let update else { return }
         do {
-            let info = try unsafe bindings.readDeviceInfo.unsafeInvoke(on: remote.object)
             // Without display info the observer's last report stands, and it reports again when the info arrives.
-            guard let displayInfo = try unsafe bindings.readDisplayInfo.unsafeInvoke(on: info) else { return }
+            guard let displayInfo = try bindings.panels.currentInfo(of: remote) else { return }
             update(.success(try project(displayInfo)))
         } catch {
             update(.failure(error))
@@ -212,9 +232,8 @@ package final class CoreDeviceDisplayGeometry {
     }
 
     private func read(initial: inout RemoteScreenFramebuffer.Display?) throws -> RemoteScreenFramebuffer.Display? {
-        let info = try unsafe bindings.readDeviceInfo.unsafeInvoke(on: remote.object)
         // The async display-info request can finish before the device-info snapshot includes it.
-        guard let displayInfo = try unsafe bindings.readDisplayInfo.unsafeInvoke(on: info) else { return initial }
+        guard let displayInfo = try bindings.panels.currentInfo(of: remote) else { return initial }
         initial = nil
         return try project(displayInfo)
     }
@@ -246,7 +265,7 @@ package final class CoreDeviceDisplayGeometry {
             return (bindings, frame)
         }
         let info = try await unsafe bindings.readInitialDisplayInfo.unsafeInvoke(on: remote.object)
-        guard let display = try bindings.shownDisplay(among: unsafe bindings.displays.unsafeInvoke(on: info))
+        guard let display = try bindings.panels.shownDisplay(among: unsafe bindings.panels.displays.unsafeInvoke(on: info))
         else { return nil }
         // DeviceKit's initializer consumes the CoreDevice display, so its identifiers are read first.
         let chrome = try unsafe frame.chromeIdentifier.unsafeInvoke(on: display)
@@ -259,13 +278,13 @@ package final class CoreDeviceDisplayGeometry {
     }
 
     private func project(_ displayInfo: NativeSwiftValue) throws -> RemoteScreenFramebuffer.Display? {
-        let candidates = try unsafe bindings.displays.unsafeInvoke(on: displayInfo)
+        let candidates = try unsafe bindings.panels.displays.unsafeInvoke(on: displayInfo)
         var builtIn: [RemoteScreenBuiltInDisplay] = []
         let found: NativeSwiftValue?
         if let displayUniqueID {
-            found = try candidates.first(where: { try unsafe bindings.uniqueID.unsafeInvoke(on: $0) == displayUniqueID })
+            found = try candidates.first(where: { try unsafe bindings.panels.uniqueID.unsafeInvoke(on: $0) == displayUniqueID })
         } else {
-            let states = try bindings.states(of: candidates)
+            let states = try bindings.panels.states(of: candidates)
             found = DisplayState.shownIndex(among: states, carrying: videoDisplay).map { candidates[$0] }
             let panels = states.indices.filter { states[$0].isBuiltIn }
             if panels.count > 1 {
@@ -280,11 +299,11 @@ package final class CoreDeviceDisplayGeometry {
         }
         guard let display = found else { return nil }
         // DeviceKit's initializer consumes the CoreDevice display, so its identifiers are read first.
-        let identifier = try unsafe bindings.identifier.unsafeInvoke(on: display)
-        let isPrimary = try unsafe bindings.primary.unsafeInvoke(on: display)
+        let identifier = try unsafe bindings.panels.identifier.unsafeInvoke(on: display)
+        let isPrimary = try unsafe bindings.panels.primary.unsafeInvoke(on: display)
         let chrome = try unsafe frame.chromeIdentifier.unsafeInvoke(on: display)
         let mask = try unsafe frame.maskIdentifier.unsafeInvoke(on: display)
-        let value = try unsafe bindings.makeDisplay.unsafeInvoke(display, bindings.orientation.unsafeInvoke(on: displayInfo))
+        let value = try unsafe bindings.makeDisplay.unsafeInvoke(display, bindings.panels.orientation.unsafeInvoke(on: displayInfo))
         let angle = try unsafe bindings.normalizedOrientation.unsafeInvoke(on: value).converted(to: .degrees).value
         let displaySize = try unsafe bindings.displaySize.unsafeInvoke(on: value)
         let size = try unsafe bindings.pointSize.unsafeInvoke(on: displaySize)
@@ -446,9 +465,8 @@ package final class NativeDeviceCanvas {
         while displays.isEmpty {
             try Task.checkCancellation()
             let result = try withPortableObservationTracking(options: .didSet) { () throws -> [NativeSwiftValue] in
-                let info = try unsafe bindings.readDeviceInfo.unsafeInvoke(on: remote.object)
-                guard let info = try unsafe bindings.readDisplayInfo.unsafeInvoke(on: info) else { return [] }
-                return try unsafe bindings.displays.unsafeInvoke(on: info)
+                guard let info = try bindings.panels.currentInfo(of: remote) else { return [] }
+                return try unsafe bindings.panels.displays.unsafeInvoke(on: info)
             } onChange: { _ in continuation.yield(()) }
             displays = result.value
             if displays.isEmpty {
