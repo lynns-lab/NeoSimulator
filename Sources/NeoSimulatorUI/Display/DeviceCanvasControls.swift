@@ -1,6 +1,7 @@
 import AppKit
 import NeoSimulatorKit
 import NeoSimulatorPresentationAdapters
+import Observation
 import SwiftUI
 
 /// Bottom canvas content retained with the screen across presentations.
@@ -11,6 +12,7 @@ package final class DeviceCanvasControls: NSView {
     package var xcodeURL: URL?
     private let host = CanvasControlsHostingView(rootView: CanvasBottomContent())
     private var content = CanvasBottomContent()
+    private let rotation = CanvasBottomContent.Rotation()
     private let screenshotBanner = NSHostingView(rootView: AnyView(EmptyView()))
     private let screenshotWindowID = UUID()
     private var screenshotDevice: NativeScreenshotControls.Target?
@@ -19,7 +21,6 @@ package final class DeviceCanvasControls: NSView {
     private var modifierMonitor: Any?
     private var artworkXcodeURL: URL?
     private var artworkTask: Task<Void, Never>?
-    private var rotationImages: [DeviceCommand.ID: NSImage] = [:]
     private var postureImages: [DevicePosture: NSImage] = [:]
 
     package init() {
@@ -34,9 +35,37 @@ package final class DeviceCanvasControls: NSView {
             host.topAnchor.constraint(equalTo: topAnchor),
             host.bottomAnchor.constraint(equalTo: bottomAnchor),
         ])
+    }
+
+    package override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        followRotationModifiers()
+    }
+
+    private func followRotationModifiers() {
+        guard window != nil, content.rotation != nil else {
+            if let modifierMonitor { NSEvent.removeMonitor(modifierMonitor) }
+            modifierMonitor = nil
+            return
+        }
+        // The guest can receive a synthetic modifier release. Restore the held keys without reading the
+        // button's direction inside the observation that refreshes the whole screen.
+        setRotationDirection(DeviceCommand.canvasRotation(modifierFlags: NSEvent.modifierFlags))
+        guard modifierMonitor == nil else { return }
         modifierMonitor = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) { [weak self] event in
-            self?.render(modifierFlags: event.modifierFlags)
+            let direction = DeviceCommand.canvasRotation(modifierFlags: event.modifierFlags)
+            if let self, rotation.direction != direction { setRotationDirection(direction) }
             return event
+        }
+    }
+
+    private func setRotationDirection(_ direction: DeviceCommand.ID) {
+        // Without matching symbols the alternate label can change the minimum window width.
+        let previousSize = content.hasMatchingRotationSymbols ? nil : fittingSize
+        rotation.direction = direction
+        if let previousSize {
+            host.layoutSubtreeIfNeeded()
+            if previousSize != fittingSize { onLayoutChange?() }
         }
     }
 
@@ -114,12 +143,11 @@ package final class DeviceCanvasControls: NSView {
                 recordingStartDate: Date? = nil, nativePoses: NativeDevicePoseControls? = nil,
                 nativePosesEnabled: Bool = true, posture: DevicePostureModel? = nil,
                 postureEnabled: Bool = true, postureAvailable: Bool = true, pairedDeviceName: String? = nil) {
-        content.actions = ["home", "capture", "record", "rotate"].filter(supports).map { identifier in
+        content.actions = ["home", "capture", "record"].filter(supports).map { identifier in
             let title = switch identifier {
             case "home": "Home"
             case "capture": "Save Screenshot…"
-            case "record": recordingTitle
-            default: DeviceCommand.command(DeviceCommand.canvasRotation(modifierFlags: NSEvent.modifierFlags)).title
+            default: recordingTitle
             }
             let symbol: String? = switch identifier {
             case "home": "app.grid.3x3"
@@ -135,6 +163,8 @@ package final class DeviceCanvasControls: NSView {
         content.recordingStartDate = recordingStartDate
         content.nativePoses = nativePoses?.isAvailable == true ? nativePoses : nil
         content.nativePosesEnabled = nativePosesEnabled
+        content.rotation = content.nativePoses == nil && supports("rotate") ? rotation : nil
+        content.rotation?.isEnabled = isEnabled("rotate")
         content.postures = posture?.isSupported == true && content.nativePoses == nil ? DevicePosture.allCases.map {
             CanvasAction(id: "posture." + $0.rawValue, title: $0.title,
                          enabled: postureEnabled && postureAvailable && posture?.canSelect == true,
@@ -145,21 +175,18 @@ package final class DeviceCanvasControls: NSView {
         render()
     }
 
-    private func render(modifierFlags: NSEvent.ModifierFlags = NSEvent.modifierFlags) {
+    private func render() {
+        followRotationModifiers()
         let previousSize = fittingSize
         let wasHidden = isHidden
-        let rotation = DeviceCommand.canvasRotation(modifierFlags: modifierFlags)
-        for index in content.actions.indices where content.actions[index].id == "rotate" {
-            content.actions[index].image = rotationImages[rotation]
-            content.actions[index].title = DeviceCommand.command(rotation).title
-        }
         for index in content.postures.indices {
             let id = content.postures[index].id
             content.postures[index].image = DevicePosture.allCases.first { "posture." + $0.rawValue == id }.flatMap { postureImages[$0] }
         }
         content.onAction = { [weak self] in self?.onAction?($0) }
         host.rootView = content
-        isHidden = content.pairedDeviceName == nil && content.actions.isEmpty && content.postures.isEmpty && content.nativePoses == nil
+        isHidden = content.pairedDeviceName == nil && content.actions.isEmpty && content.rotation == nil
+            && content.postures.isEmpty && content.nativePoses == nil
         host.invalidateIntrinsicContentSize()
         invalidateIntrinsicContentSize()
         // Measure the hosting view's updated constraints before notifying the
@@ -172,7 +199,7 @@ package final class DeviceCanvasControls: NSView {
         guard let xcodeURL, xcodeURL != artworkXcodeURL else { return }
         artworkXcodeURL = xcodeURL
         artworkTask?.cancel()
-        rotationImages.removeAll()
+        content.rotationImages.removeAll()
         postureImages.removeAll()
         artworkTask = Task { [weak self] in
             let deviceKitCatalog = xcodeURL.appendingPathComponent("Contents/SharedFrameworks/DeviceKit.framework/Versions/A/Resources/Assets.car")
@@ -195,7 +222,7 @@ package final class DeviceCanvasControls: NSView {
                 postures[posture] = resource?.image
             }
             guard let self else { return }
-            self.rotationImages = rotations
+            self.content.rotationImages = rotations
             self.postureImages = postures
             self.render()
         }
@@ -223,16 +250,33 @@ private final class CanvasControlsHostingView: NSHostingView<CanvasBottomContent
 }
 
 private struct CanvasBottomContent: View {
+    @MainActor @Observable
+    final class Rotation {
+        var direction = DeviceCommand.canvasRotation(modifierFlags: NSEvent.modifierFlags)
+        var isEnabled = false
+
+        func action(using images: [DeviceCommand.ID: NSImage]) -> CanvasAction {
+            CanvasAction(id: "rotate", title: DeviceCommand.command(direction).title, image: images[direction], enabled: isEnabled)
+        }
+    }
+
     var screenshot: AnyView?
     var saves: NativeScreenshotSaves?
     var takeScreenshot = ScreenshotCommand()
     var pairedDeviceName: String?
     var actions: [CanvasAction] = []
+    var rotation: Rotation?
+    var rotationImages: [DeviceCommand.ID: NSImage] = [:]
     var postures: [CanvasAction] = []
     var recordingStartDate: Date?
     var nativePoses: NativeDevicePoseControls?
     var nativePosesEnabled = true
     var onAction: (String) -> Void = { _ in }
+
+    var hasMatchingRotationSymbols: Bool {
+        guard let left = rotationImages[.rotateLeft], let right = rotationImages[.rotateRight] else { return false }
+        return left.size == right.size
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -258,22 +302,20 @@ private struct CanvasBottomContent: View {
 
     private var actionBar: some View {
         HStack {
-            let primary = actions.filter { $0.id != "rotate" }
-            if !primary.isEmpty {
-                CanvasActionGroup(count: primary.count) {
-                    ForEach(primary) { action in button(action) }
+            if !actions.isEmpty {
+                CanvasActionGroup(count: actions.count) {
+                    ForEach(actions) { action in button(action) }
                 }
             }
-            let rotations = actions.filter { $0.id == "rotate" }
             if let nativePoses {
                 let controls = nativePoses.actionBarControls
                 CanvasActionGroup(count: controls.count) {
                     ForEach(controls.indices, id: \.self) { controls[$0] }
                 }
                 .disabled(!nativePosesEnabled)
-            } else if !rotations.isEmpty || !postures.isEmpty {
-                CanvasActionGroup(count: rotations.count + postures.count) {
-                    ForEach(rotations) { action in button(action) }
+            } else if rotation != nil || !postures.isEmpty {
+                CanvasActionGroup(count: (rotation == nil ? 0 : 1) + postures.count) {
+                    if let rotation { actionButton(rotation.action(using: rotationImages)) }
                     ForEach(postures) { action in button(action) }
                 }
             }
