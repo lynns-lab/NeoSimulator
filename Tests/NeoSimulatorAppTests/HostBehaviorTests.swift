@@ -562,9 +562,56 @@ struct HostBehaviorTests {
         #expect(try RendererRequest(url: #require(URL(string: "neosimulator-renderer://quit?ask=true"))) == .quit(asks: true))
         #expect(try RendererRequest(url: #require(URL(string: "neosimulator-renderer://activate"))) == .activate)
         #expect(try RendererRequest(url: #require(URL(string: "neosimulator-renderer://show-browser"))) == .showBrowser)
+        let forwarded = RendererRequest.openDevice(selected).managerURL(headless: false, hasWindows: false)
+        components.scheme = "neosimulator"
+        #expect(forwarded == components.url)
+        #expect(RendererRequest.activate.managerURL(headless: false, hasWindows: true) == nil)
+        #expect(RendererRequest.showBrowser.managerURL(headless: true, hasWindows: false) == nil)
         #expect(throws: (any Error).self) {
             try RendererRequest(url: #require(URL(string: "neosimulator-renderer://open-device")))
         }
+    }
+
+    @Test func aManagedQuitResumesRequestsOnlyAfterCancellation() async throws {
+        let pending = RendererRequest.PendingQuit()
+        var link = try #require(RendererRequest.quit(asks: true).managerURL(headless: false, hasWindows: true))
+        var resumed: [RendererRequest.Batch] = []
+        let id = pending.hold([.success(.activate)], appendingTo: &link) { resumed.append($0) }
+        #expect(pending.enqueueIfWaiting(.success(.showBrowser)))
+        let query = try #require(URLComponents(url: link, resolvingAgainstBaseURL: false)?.queryItems)
+        #expect(query.first { $0.name == "ask" }?.value == "true")
+        #expect(query.first { $0.name == "request" }?.value == id.uuidString)
+        RendererRequest.answerQuitPrompt(query) { false }
+        try await wait { !resumed.isEmpty }
+        #expect(try resumed.first?.map { try $0.get() } == [.activate, .showBrowser])
+    }
+
+    @Test(arguments: [true, false])
+    func aLateCancellationKeepsRequestsOnHoldUntilTheSecondQuitAnswers(_ accepted: Bool) throws {
+        let pending = RendererRequest.PendingQuit()
+        var first = try #require(RendererRequest.quit(asks: true).managerURL(headless: true, hasWindows: false))
+        var resumed: [RendererRequest.Batch] = []
+        let id = pending.hold([.success(.activate)], appendingTo: &first) { resumed.append($0) }
+        #expect(!pending.enqueueIfWaiting(.success(.quit(asks: false))))
+        var second = try #require(RendererRequest.quit(asks: false).managerURL(headless: true, hasWindows: false))
+        let next = pending.hold([], appendingTo: &second) { resumed.append($0) }
+        pending.finish(id, accepted: false)
+        #expect(resumed.isEmpty)
+        #expect(pending.enqueueIfWaiting(.success(.showBrowser)))
+        pending.finish(next, accepted: accepted)
+        #expect(!pending.enqueueIfWaiting(.success(.showBrowser)))
+        if accepted { #expect(resumed.isEmpty) }
+        else { #expect(try resumed.first?.map { try $0.get() } == [.activate, .showBrowser]) }
+    }
+
+    @Test func aMissingQuitReplyReleasesLaterRendererRequests() async throws {
+        let pending = RendererRequest.PendingQuit()
+        var quit = try #require(RendererRequest.quit(asks: true).managerURL(headless: true, hasWindows: false))
+        var result: RendererRequest.Batch?
+        let id = pending.hold([.success(.activate)], appendingTo: &quit) { result = $0 }
+        pending.waitForReply(to: id, limit: .zero)
+        try await wait { result != nil }
+        #expect(try result?.map { try $0.get() } == [.activate])
     }
 
     @Test func rendererMigrationPreservesStandaloneSettingsOnceWithoutOverwritingNewChoices() throws {

@@ -814,6 +814,47 @@ extension ManagerModelTests {
         try await app.model.quitRenderer(keepingDevicesRunning: true)
     }
 
+    @Test(arguments: ["launch", "separate requests", "during nested confirmations"])
+    func aQuitURLLeavesItsTaskAndStopsLaterHostChanges(_ delivery: String) async throws {
+        let application = NSApplication.shared
+        let source = ManagerModelSource(devices: [])
+        let access = HostPreferenceAccess(file: URL.temporaryDirectory.appending(path: UUID().uuidString))
+        var requestedInTask: Bool?
+        let app = AppDelegate(makeLicenses: SettingsPreview.licenses, hostPreferenceAccess: access, terminate: {
+            requestedInTask = withUnsafeCurrentTask { $0 != nil }
+        })
+        app.model = SimulatorManagerModel(source: source)
+        defer { app.mainWindow?.window?.close() }
+        let quit = try #require(URL(string: "neosimulator://quit"))
+        let changeHost = try #require(URL(string: "neosimulator://select-host?mode=device-hub"))
+        if delivery == "launch" {
+            app.application(application, open: [quit, changeHost])
+            app.startManager()
+        } else {
+            app.startManager()
+            try await wait { app.mainWindow != nil && !app.model.isBusy }
+            if delivery == "during nested confirmations" {
+                let ask = try #require(URL(string: "neosimulator://quit?ask=true"))
+                RunLoop.main.perform(inModes: [.modalPanel]) {
+                    MainActor.assumeIsolated {
+                        RunLoop.main.perform(inModes: [.modalPanel]) {
+                            MainActor.assumeIsolated { app.application(application, open: [quit]) }
+                        }
+                        app.application(application, open: [ask])
+                    }
+                }
+                app.application(application, open: [ask, changeHost])
+            } else {
+                app.application(application, open: [quit])
+                app.application(application, open: [changeHost])
+            }
+        }
+        try await wait { requestedInTask != nil && !app.model.isBusy }
+        #expect(requestedInTask == false)
+        #expect(await source.selectedHosts.isEmpty)
+        try await app.model.quitRenderer(keepingDevicesRunning: true)
+    }
+
     @Test func relaunchWaitsForTheOldProcessToExit() async throws {
         let owner = Process()
         owner.executableURL = URL(fileURLWithPath: "/bin/cat")

@@ -41,7 +41,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var settingsWindow: SettingsWindowController?
     private var newSimulatorWindows: [DeviceInventoryID?: NewSimulatorWindowController] = [:]
     private var preparingNewSimulators: Set<DeviceInventoryID?> = []
-    private var quitting = false
+    private enum Termination { case idle, requested, finishing }
+    private var termination = Termination.idle
+    private var quitting: Bool { termination != .idle }
     /// What went wrong with the operations that a quit waits for. A modal alert here would hold the wait, so a quit
     /// reports them when it ends.
     private var quitFailures: [any Error] = []
@@ -67,17 +69,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private let makeLicenses: () -> NSViewController
     private let splitViewAutosaveName: NSSplitView.AutosaveName?
+    private let terminate: @MainActor () -> Void
 
     init(
         makeLicenses: @escaping () -> NSViewController,
         shortcuts: MenuShortcuts = MenuShortcuts(),
         hostPreferenceAccess: HostPreferenceAccess = HostPreferenceAccess(),
-        splitViewAutosaveName: NSSplitView.AutosaveName? = nil
+        splitViewAutosaveName: NSSplitView.AutosaveName? = nil,
+        terminate: @escaping @MainActor () -> Void = { NSApp.terminate(nil) }
     ) {
         self.shortcuts = shortcuts
         self.makeLicenses = makeLicenses
         self.hostPreferenceAccess = hostPreferenceAccess
         self.splitViewAutosaveName = splitViewAutosaveName
+        self.terminate = terminate
         super.init()
     }
 
@@ -222,10 +227,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.hasStarted = true
                 self.showDevices(nil)
                 self.model.start()
-                self.processObservation.start()
                 let urls = self.launchURLs
                 self.launchURLs.removeAll()
-                if !urls.isEmpty { self.application(NSApp, open: urls) }
+                if !self.handleOpenURLs(urls) { self.processObservation.start() }
             } catch is CancellationError {
             } catch {
                 self.present(error)
@@ -307,8 +311,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard !quitting else { return .terminateLater }
-        quitting = true
+        guard termination != .finishing else { return .terminateLater }
+        termination = .finishing
         startupTask?.cancel()
         onboardingWindow?.close()
         updateCoreDeviceInitializationNotice(false)
@@ -359,7 +363,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 answer(true)
             } catch {
                 if let relaunchProcess, relaunchProcess.isRunning { relaunchProcess.terminate() }
-                quitting = false
+                termination = .idle
                 if restartsAfterQuitting { quitKeepingDevicesRunning = nil }
                 restartsAfterQuitting = false
                 model.resumeAfterCancelledQuit()
@@ -401,9 +405,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func application(_ application: NSApplication, open urls: [URL]) {
-        guard hasStarted else { launchURLs.append(contentsOf: urls); return }
-        prepareMainWindow()
-        for url in urls where url.scheme == "neosimulator" {
+        guard hasStarted || quitting else { launchURLs.append(contentsOf: urls); return }
+        _ = handleOpenURLs(urls)
+    }
+
+    /// A quit request ends the batch. Starting device-set observation then can leave registration in flight at exit.
+    private func handleOpenURLs(_ urls: [URL]) -> Bool {
+        if !quitting { prepareMainWindow() }
+        func requestsConfirmation(_ query: [URLQueryItem]) -> Bool {
+            query.first(where: { $0.name == "ask" })?.value == "true"
+        }
+        for (index, url) in urls.enumerated() where url.scheme == "neosimulator" {
+            if url.host == "quit" {
+                let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+                let asks = requestsConfirmation(query) && !urls[(index + 1)...].contains {
+                    $0.scheme == "neosimulator" && $0.host == "quit" &&
+                        !requestsConfirmation(URLComponents(url: $0, resolvingAgainstBaseURL: false)?.queryItems ?? [])
+                }
+                RendererRequest.answerQuitPrompt(query) { requestQuit(asking: asks) }
+                continue
+            }
+            guard !quitting else { continue }
             switch url.host {
             case "settings": showSettings(nil)
             case "devices": showDevices(nil)
@@ -414,11 +436,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             case "restore-screen":
                 guard let restoration = SimulatorScreenRestoration(url: url) else { continue }
                 mainWindow?.restoreScreen(restoration)
-            case "quit":
-                if URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?
-                    .first(where: { $0.name == "ask" })?.value == "true" {
-                    quitAsking(nil)
-                } else { NSApp.terminate(nil) }
             case "select-host":
                 if let raw = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?
                     .first(where: { $0.name == "mode" })?.value,
@@ -426,6 +443,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             default: break
             }
         }
+        return quitting
     }
 
     func applicationWillHide(_ notification: Notification) {
@@ -582,11 +600,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard !model.isBusy, !quitting, model.frameworks.needsRestart else { return }
         restartsAfterQuitting = true
         quitKeepingDevicesRunning = true
-        NSApp.terminate(nil)
+        _ = requestQuit(asking: false)
     }
 
     @objc private func quitAsking(_ sender: Any?) {
-        guard !quitting else { return }
+        _ = requestQuit(asking: true)
+    }
+
+    private func requestQuit(asking: Bool) -> Bool {
+        guard !quitting else { return true }
+        // A second quit can dismiss the prompt while its modal loop is servicing requests.
+        if asking, !confirmQuit() { return quitting }
+        termination = .requested
+        HostApplication.requestTermination { [weak self] in
+            guard let self, self.termination == .requested else { return }
+            self.terminate()
+        }
+        return true
+    }
+
+    private func confirmQuit() -> Bool {
         let defaults = UserDefaults(suiteName: "dev.lynnswap.NeoSimulator.Renderer") ?? .standard
         let alert = NSAlert()
         alert.messageText = "Do you want to shut down the simulated devices?"
@@ -600,13 +633,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             alert.buttons[0].keyEquivalent = ""
             alert.buttons[1].keyEquivalent = "\r"
         }
-        switch alert.runModal() {
+        let response = alert.runModal()
+        guard !quitting else { return false }
+        switch response {
         case .alertFirstButtonReturn: quitKeepingDevicesRunning = false
         case .alertSecondButtonReturn: quitKeepingDevicesRunning = true
-        default: return
+        default: return false
         }
         if alert.suppressionButton?.state == .on { defaults.set(quitKeepingDevicesRunning, forKey: "DetachOnAppQuit") }
-        NSApp.terminate(nil)
+        return true
     }
 
     private func updateCoreDeviceInitializationNotice(_ delayed: Bool) {

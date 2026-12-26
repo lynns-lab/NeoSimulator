@@ -17,9 +17,10 @@ package final class HostApplication: NSObject, NSApplicationDelegate, DeviceBrow
     private var handoverSignal: DispatchSourceSignal?
     private static weak var handoverTarget: HostApplication?
     private var handoverRequested = false
-    private var managerRequestedQuit = false
+    private var quitAccepted = false
     private var ownerExitRequested = false
     private var quitChoice: DeviceLifetimeChoice?
+    private let pendingQuit = RendererRequest.PendingQuit()
     private var terminationTask: Task<Void, Never>?
     private var browser: DeviceBrowserWindowController?
     private var newSimulator: NewSimulatorWindowController?
@@ -134,7 +135,7 @@ package final class HostApplication: NSObject, NSApplicationDelegate, DeviceBrow
     }
 
     private func openRequestedSimulator(_ identifier: SimulatorDeviceIdentifier, requestIdentifier: String? = nil, bootIfNeeded: Bool = true) {
-        guard terminationTask == nil, !isStopped else {
+        guard !closing else {
             if let requestIdentifier {
                 acknowledgeOpen(identifier, requestIdentifier: requestIdentifier, failure: "The simulator display is closing.")
             }
@@ -174,20 +175,52 @@ package final class HostApplication: NSObject, NSApplicationDelegate, DeviceBrow
     }
 
     package func application(_ application: NSApplication, open urls: [URL]) {
-        for url in urls {
+        handle(RendererRequest.requests(for: urls))
+    }
+
+    package func handle(_ requests: RendererRequest.Batch) {
+        var managerURLs: [URL] = []
+        for (index, result) in requests.enumerated() {
+            // An alert in the previous iteration can have serviced another URL callback.
+            guard !closing else { return }
+            if pendingQuit.enqueueIfWaiting(result) { continue }
             do {
-                switch try RendererRequest(url: url) {
-                case .openDevice(let identifier):
-                    if isManaged { openManager(command: "open-device", queryItems: identifier.queryItems) }
-                    else { openRequestedSimulator(identifier) }
+                var request = try result.get()
+                // Startup replay can deliver an unconditional quit before the first prompt even opens.
+                if request == .quit(asks: true),
+                   requests[(index + 1)...].contains(where: { (try? $0.get()) == .quit(asks: false) }) {
+                    request = .quit(asks: false)
+                }
+                if isManaged, var url = request.managerURL(headless: isHeadless, hasWindows: !engine.windowControllers.isEmpty) {
+                    if case .quit = request {
+                        let id = pendingQuit.hold(Array(requests.dropFirst(index + 1)), appendingTo: &url) { [weak self] remaining in
+                            self?.handle(remaining)
+                        }
+                        managerURLs.append(url)
+                        Self.requestTermination { [managerURLs] in
+                            self.openManager(urls: managerURLs, quitRequest: id)
+                        }
+                        return
+                    }
+                    managerURLs.append(url)
+                    continue
+                }
+                switch request {
+                case .openDevice(let identifier): openRequestedSimulator(identifier)
                 case .quit(let asks):
-                    if asks { quitAsking() }
-                    else { Self.requestTermination() }
+                    if asks, !confirmQuit() { continue }
+                    quitAccepted = true
+                    Self.requestTermination()
+                    return
                 case .activate: activateWindows()
                 case .showBrowser: showDeviceBrowser()
                 }
-            } catch { NSAlert(presenting: error).runModal() }
+            } catch {
+                if isHeadless { hostLog(error.localizedDescription) }
+                else { NSAlert(presenting: error).runModal() }
+            }
         }
+        if !managerURLs.isEmpty { openManager(urls: managerURLs) }
     }
 
     private func receiveManagerRequest(action: String?, identifier: SimulatorDeviceIdentifier?, requestIdentifier: String?, keepRunning: Bool?) {
@@ -265,7 +298,7 @@ package final class HostApplication: NSObject, NSApplicationDelegate, DeviceBrow
         case "activate": activateWindows()
         case "show-browser": showDeviceBrowser()
         case "quit":
-            managerRequestedQuit = true
+            quitAccepted = true
             if let keepRunning { quitChoice = keepRunning ? .keepRunning : .shutDown }
             Self.requestTermination()
         default: break
@@ -300,25 +333,32 @@ package final class HostApplication: NSObject, NSApplicationDelegate, DeviceBrow
     package func showManagerSettings() { openManager(command: "settings") }
 
     private func openManager(command: String, queryItems: [URLQueryItem] = []) {
-        var components = URLComponents()
-        components.scheme = "neosimulator"
-        components.host = command
-        components.queryItems = queryItems.isEmpty ? nil : queryItems
-        guard let url = components.url else { return }
-        let managerURL = Bundle.main.bundleURL.deletingLastPathComponent()
-            .deletingLastPathComponent().deletingLastPathComponent()
-        Task {
-            do {
-                try await openManagerURL(url, at: managerURL)
-            } catch { NSAlert(presenting: error).runModal() }
-        }
+        guard let url = RendererRequest.managerURL(command: command, queryItems: queryItems) else { return }
+        openManager(urls: [url])
     }
 
-    private func openManagerURL(_ url: URL, at managerURL: URL) async throws {
-        let configuration = NSWorkspace.OpenConfiguration()
-        configuration.activates = true
-        configuration.allowsRunningApplicationSubstitution = false
-        try await NSWorkspace.shared.open([url], withApplicationAt: managerURL, configuration: configuration)
+    private func openManager(urls: [URL], quitRequest: UUID? = nil) {
+        let managerURL = Bundle.main.bundleURL.deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        Task { [self] in
+            if isManaged {
+                guard forwardsToManager else { return }
+                if let owner, !owner.isRunning(applicationURL: managerURL) { return }
+            }
+            do {
+                let configuration = NSWorkspace.OpenConfiguration()
+                configuration.activates = true
+                configuration.allowsRunningApplicationSubstitution = false
+                try await NSWorkspace.shared.open(urls, withApplicationAt: managerURL, configuration: configuration)
+                if let quitRequest {
+                    pendingQuit.waitForReply(to: quitRequest, limit: HostPreferences.terminationLimit)
+                }
+            } catch {
+                if let quitRequest { pendingQuit.finish(quitRequest, accepted: false) }
+                if isManaged { report(error) }
+                else { NSAlert(presenting: error).runModal() }
+            }
+        }
     }
 
     package static func observeHandoverSignal(_ onHandover: @escaping @MainActor @Sendable () -> Void) -> DispatchSourceSignal {
@@ -351,38 +391,37 @@ package final class HostApplication: NSObject, NSApplicationDelegate, DeviceBrow
 
     /// Terminate from a run-loop callback after dismissing modal alerts.
     /// AppKit termination inside a main-queue block or modal loop deadlocks pending main-actor work.
-    private static func requestTermination() {
-        RunLoop.main.perform(inModes: [.common]) {
+    package static func requestTermination(_ terminate: @escaping @MainActor () -> Void = { NSApp.terminate(nil) }) {
+        RunLoop.main.perform(inModes: [.default, .modalPanel]) {
             MainActor.assumeIsolated {
-                if NSApp.modalWindow != nil {
-                    NSApp.abortModal()
-                    // The modal loop notices the abort after its next event.
-                    if let event = NSEvent.otherEvent(with: .applicationDefined, location: .zero, modifierFlags: [],
-                                                      timestamp: 0, windowNumber: 0, context: nil, subtype: 0,
-                                                      data1: 0, data2: 0) {
-                        NSApp.postEvent(event, atStart: false)
-                    }
+                guard NSApp.modalWindow != nil else {
+                    terminate()
+                    return
                 }
-                RunLoop.main.perform(inModes: [.default]) {
-                    MainActor.assumeIsolated { NSApp.terminate(nil) }
+                NSApp.abortModal()
+                // A prompt can sit above another alert. Each modal loop notices its own abort on the next event.
+                if let event = NSEvent.otherEvent(with: .applicationDefined, location: .zero, modifierFlags: [],
+                                                  timestamp: 0, windowNumber: 0, context: nil, subtype: 0,
+                                                  data1: 0, data2: 0) {
+                    NSApp.postEvent(event, atStart: false)
                 }
+                requestTermination(terminate)
             }
         }
     }
 
-    /// Quit NeoSimulator…: asks whether to shut the devices down, and quits
-    /// unless the choice is Cancel.
     package func quitAsking() {
-        if isManaged {
-            openManager(command: "quit", queryItems: [URLQueryItem(name: "ask", value: "true")])
-            return
-        }
+        handle([.success(.quit(asks: true))])
+    }
+
+    private func confirmQuit() -> Bool {
         let alert = DeviceLifetimeChoice.alert(
             quitting: true, keepsRunningByDefault: HostPreferences.defaults.bool(forKey: HostPreferences.detachOnAppQuit))
-        guard let choice = DeviceLifetimeChoice.choice(
-            for: alert.runModal(), of: alert, rememberingAs: HostPreferences.detachOnAppQuit) else { return }
+        let response = alert.runModal()
+        guard !closing, let choice = DeviceLifetimeChoice.choice(
+            for: response, of: alert, rememberingAs: HostPreferences.detachOnAppQuit) else { return false }
         quitChoice = choice
-        NSApp.terminate(nil)
+        return true
     }
 
     /// Brings the existing creation form forward or opens one.
@@ -440,14 +479,20 @@ package final class HostApplication: NSObject, NSApplicationDelegate, DeviceBrow
     }
 
     package func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        activateWindows()
+        handle([.success(.activate)])
         return true
     }
     package func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
+    private var closing: Bool {
+        quitAccepted || handoverRequested || ownerExitRequested || engine.isStopped || terminationTask != nil
+    }
+
+    private var forwardsToManager: Bool { isManaged && !closing }
+
     package func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        if isManaged, !engine.isStopped, !managerRequestedQuit, !handoverRequested, !ownerExitRequested {
-            openManager(command: "quit")
+        if forwardsToManager {
+            handle([.success(.quit(asks: false))])
             return .terminateCancel
         }
         guard terminationTask == nil else { return .terminateLater }
