@@ -539,6 +539,16 @@ extension SimulatorHostTests {
             controller.showCompactWindow()
             try await wait { !controller.session.isBusy && controller.session.orientation == .portrait }
             #expect(window.frame == frame)
+            if mode == "legacy" {
+                display.guestInterfaceAngle = 0
+                _ = controller.session.followGuestInterfaceOrientation(enabled: true)
+                #expect(window.frame == frame)
+            }
+            let width = controls.fittingSize.width
+            controls.update(supports: { _ in true }, isEnabled: { _ in true }, recordingTitle: "Stop Recording",
+                            recordingStartDate: Date.now.addingTimeInterval(-10))
+            #expect(controls.fittingSize.width > width)
+            #expect(window.frame == frame)
         }
 
         if !native {

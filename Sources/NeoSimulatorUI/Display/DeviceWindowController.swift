@@ -24,6 +24,7 @@ package final class DeviceWindowController: NSWindowController, DevicePresentati
     private var orientationRead = OrientationRead.notStarted
     /// Waits for the guest to start before the orientation is read, holding none of the session's operations.
     private var orientationStartup: Task<Void, Never>?
+    /// A moved or tabbed preview owns its viewport across asynchronous display and control updates.
     private enum CompactPlacement { case initial, keepPreview, presented }
     private var compactPlacement: CompactPlacement = .initial
     private let cascade: WindowCascade
@@ -509,7 +510,7 @@ package final class DeviceWindowController: NSWindowController, DevicePresentati
         session.onDisplayRotation = { [weak self, weak session] angle, update in
             guard let self, let session, self.session === session else { update(); return }
             let rotation = angle - session.displayAngle
-            // A rotation before the initial read starts supersedes the preview's placement.
+            // Initial orientation is part of connecting the display. A later rotation resizes the window.
             if rotation != 0, self.orientationRead != .reading { self.finishPreview() }
             let previous = self.content.rotationSnapshot
             let untouched = self.initialPlacement.map { self.window?.frame == $0.frame } ?? false
@@ -736,7 +737,8 @@ package final class DeviceWindowController: NSWindowController, DevicePresentati
         bezelChanged()
         orientationStartup?.cancel()
         orientationRead = .notStarted
-        finishInitialPlacement()
+        initialPlacement = nil
+        finishPreview()
         fitting.setScale(scale)
         displayGeometryChanged()
         if present { showAndActivate() } else { readInitialOrientation() }
@@ -751,11 +753,6 @@ package final class DeviceWindowController: NSWindowController, DevicePresentati
         readInitialOrientation()
     }
 
-    private func finishInitialPlacement() {
-        initialPlacement = nil
-        finishPreview()
-    }
-
     private func finishPreview() {
         if compactPlacement == .keepPreview { compactPlacement = .presented }
     }
@@ -764,7 +761,7 @@ package final class DeviceWindowController: NSWindowController, DevicePresentati
     /// Devices without rotation keep their upright display.
     private func readInitialOrientation() {
         guard session.capabilities.rotates else {
-            finishInitialPlacement()
+            initialPlacement = nil
             return
         }
         // A reading in progress keeps the placement for its result.
@@ -778,7 +775,7 @@ package final class DeviceWindowController: NSWindowController, DevicePresentati
             do { try await session.waitForGuestStartup() } catch {
                 guard let self, self.session === session else { return }
                 self.orientationRead = .finished
-                self.finishInitialPlacement()
+                self.initialPlacement = nil
                 if !(error is CancellationError) { hostLog(error.localizedDescription) }
                 return
             }
@@ -799,7 +796,7 @@ package final class DeviceWindowController: NSWindowController, DevicePresentati
             defer {
                 if self.session === session {
                     self.orientationRead = .finished
-                    self.finishInitialPlacement()
+                    self.initialPlacement = nil
                 }
             }
             try await session.readOrientation()
@@ -811,7 +808,7 @@ package final class DeviceWindowController: NSWindowController, DevicePresentati
             }
         }, failure: { [weak self] in
             guard let self, self.session === session else { return }
-            self.finishInitialPlacement()
+            self.initialPlacement = nil
             hostLog($0.localizedDescription)
         })
     }
