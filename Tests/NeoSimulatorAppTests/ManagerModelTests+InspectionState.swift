@@ -362,6 +362,34 @@ extension ManagerModelTests {
         #expect(model.inspection.info["name"] == .string("Fresh Details"))
     }
 
+    @Test func installEligibilityObservesOnlyTheListedDeviceInItsDeviceSet() {
+        let manager = SimulatorManagerModel(source: ManagerModelSource(devices: []))
+        let registry = manager.registry
+        registry.stopReading()
+        let screen = connectScreen(registry, booted: true)
+        let other = simulator(deviceSet: "/other-set")
+        let stopped = simulator(deviceSet: "/other-set", state: .shutDown)
+        let changed = Mutex(false)
+        func observeEligibility() -> Bool {
+            changed.withLock { $0 = false }
+            return withObservationTracking {
+                manager.canInstallApplications(on: screen.id)
+            } onChange: {
+                changed.withLock { $0 = true }
+            }
+        }
+
+        #expect(!observeEligibility())
+        registry.apply(.init(devices: [other, simulator()], issues: []))
+        #expect(changed.withLock { $0 })
+        #expect(observeEligibility())
+        registry.apply(.init(devices: [stopped, simulator()], issues: []))
+        #expect(!changed.withLock { $0 })
+        registry.apply(.init(devices: [stopped, simulator(state: .shutDown)], issues: []))
+        #expect(changed.withLock { $0 })
+        #expect(!manager.canInstallApplications(on: screen.id))
+    }
+
     @Test func screenDropsInstallWithTheInspectorInstallerOfTheirDevice() async throws {
         func device(_ name: String, features: Set<String>) -> InventoryDevice {
             .remote(CoreDeviceInventoryRecord(identifier: name, udid: nil, reality: "physical", reportedName: name,
@@ -417,8 +445,8 @@ extension ManagerModelTests {
             device("unavailable-phone", family: "iPhone", available: false)].map(InventoryDevice.simulator))
         let manager = SimulatorManagerModel(source: source)
         await manager.refresh()
-        let target = NSObject()
-        let menu = SimulatorPairingMenu.make(for: phone, model: manager, target: target, action: #selector(NSApplication.terminate(_:)))
+        let deviceActions = DeviceActions(model: manager, window: nil, liveScreen: { nil })
+        let menu = deviceActions.pairingMenu(for: phone)
         #expect(manager.pairingCandidates(for: phone).map(\.identifier) == [watch.identifier])
         let actions = menu.items.filter { $0.action != nil }
         #expect(actions.map(\.title) == ["unpaired-watch", "New Watch Simulator…"])
@@ -428,8 +456,7 @@ extension ManagerModelTests {
             return
         }
         #expect(identifiers == [phone.inventoryID, watch.inventoryID])
-        let watchMenu = SimulatorPairingMenu.make(for: watch, model: manager, target: target,
-                                                 action: #selector(NSApplication.terminate(_:)))
+        let watchMenu = deviceActions.pairingMenu(for: watch)
         #expect(manager.canAddPairing(for: watch))
         #expect(manager.pairingCandidates(for: watch).map(\.identifier) == ["other-phone", "phone"])
         #expect(watchMenu.title == "Pair iPhone")
@@ -447,8 +474,7 @@ extension ManagerModelTests {
         let pairedWatch = device("paired-watch", pairs: ["existing-pair"])
         #expect(!manager.canAddPairing(for: pairedWatch))
         #expect(manager.pairingCandidates(for: pairedWatch).isEmpty)
-        let pairedMenu = SimulatorPairingMenu.make(for: pairedWatch, model: manager, target: target,
-                                                  action: #selector(NSApplication.terminate(_:)))
+        let pairedMenu = deviceActions.pairingMenu(for: pairedWatch)
         #expect(pairedMenu.items.filter { $0.action != nil }.allSatisfy { !$0.isEnabled })
         let origin = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 600, height: 400),
@@ -456,7 +482,6 @@ extension ManagerModelTests {
         origin.isReleasedWhenClosed = false
         defer { origin.close() }
         origin.orderFront(nil)
-        let deviceActions = DeviceActions(model: manager, window: nil, liveScreen: { nil })
         var createdFor: DeviceInventoryID?
         deviceActions.onNewCompanion = { createdFor = $0.inventoryID }
         let context = NSMenu()
@@ -476,7 +501,9 @@ extension ManagerModelTests {
         #expect(applicationMenu.items.contains { $0.title == "Clone…" && $0.isEnabled })
 
         var events = source.events.makeAsyncIterator()
-        manager.manage(.pair, devices: manager.inventory.filter { identifiers.contains($0.id) })
+        let pair = try #require(actions.first)
+        #expect(NSApp.sendAction(try #require(pair.action), to: pair.target, from: pair))
+        try #require(manager.managingDeviceIDs == identifiers)
         #expect(await events.next() == .manage(.pair, [phone.inventoryID, watch.inventoryID]))
         try await wait { manager.managingDeviceIDs.isEmpty }
 
@@ -488,6 +515,9 @@ extension ManagerModelTests {
                 device("unpaired-watch", set: "/custom", pairs: ["pair"]),
             ].map(InventoryDevice.simulator))
         await manager.refresh()
+        // A menu that predates the pairing must recheck this Watch before acting.
+        #expect(NSApp.sendAction(try #require(pair.action), to: pair.target, from: pair))
+        #expect(manager.managingDeviceIDs.isEmpty)
         deviceActions.populate(context, devices: [.simulator(pairedPhone)], includesViewScreen: false, window: origin)
         let unpair = try #require(context.items.first { $0.title == "Unpair unpaired-watch…" })
         #expect(NSApp.sendAction(try #require(unpair.action), to: unpair.target, from: unpair))
