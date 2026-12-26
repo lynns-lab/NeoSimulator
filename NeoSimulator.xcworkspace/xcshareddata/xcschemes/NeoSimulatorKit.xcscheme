@@ -28,6 +28,15 @@
       selectedLauncherIdentifier = "Xcode.DebuggerFoundation.Launcher.LLDB"
       shouldUseLaunchSchemeArgsEnv = "NO"
       shouldAutocreateTestPlan = "YES">
+      <MacroExpansion>
+         <BuildableReference
+            BuildableIdentifier = "primary"
+            BlueprintIdentifier = "NeoSimulatorKit"
+            BuildableName = "NeoSimulatorKit"
+            BlueprintName = "NeoSimulatorKit"
+            ReferencedContainer = "container:">
+         </BuildableReference>
+      </MacroExpansion>
       <Testables>
          <TestableReference skipped = "NO" parallelizable = "NO">
             <BuildableReference
@@ -61,6 +70,13 @@
             isEnabled = "YES">
          </CommandLineArgument>
       </CommandLineArguments>
+      <EnvironmentVariables>
+         <EnvironmentVariable
+            key = "DEVELOPER_DIR"
+            value = "$(DEVELOPER_DIR)"
+            isEnabled = "YES">
+         </EnvironmentVariable>
+      </EnvironmentVariables>
    </TestAction>
    <LaunchAction
       buildConfiguration = "Debug"
