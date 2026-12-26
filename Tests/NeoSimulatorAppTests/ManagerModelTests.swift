@@ -129,7 +129,7 @@ struct ManagerModelTests {
 
     func awaitServiceOperations(_ manager: SimulatorManagerModel) async throws {
         try await wait(timeout: .seconds(5)) {
-            !manager.isBusy && manager.activity.isEmpty && manager.managingDeviceIDs.isEmpty
+            !manager.operations.isBusy && manager.operations.activity.isEmpty && manager.operations.managingDeviceIDs.isEmpty
                 && !manager.registry.devices.contains { $0.backgroundServices.isChanging }
         }
     }

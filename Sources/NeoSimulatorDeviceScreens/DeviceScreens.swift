@@ -583,7 +583,7 @@ package final class DeviceScreens {
     /// Opens or reconnects the device's remote screen unless the device is being managed or the app is quitting.
     package func openRemoteScreen(for device: CoreDeviceInventoryRecord) -> DeviceScreen? {
         let identifier = DeviceInventoryID.coreDevice(device.identifier)
-        guard !isQuitting, !model.managingDeviceIDs.contains(identifier) else { return nil }
+        guard !isQuitting, !model.operations.isManaging(identifier) else { return nil }
         let screen = entries[identifier] ?? attach(RemoteDeviceWindowController(device: device))
         if case .remote(let controller) = screen.controller { controller.connectIfNeeded() }
         locateDisplayXcode()

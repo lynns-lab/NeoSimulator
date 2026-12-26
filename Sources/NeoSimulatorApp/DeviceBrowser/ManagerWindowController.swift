@@ -369,7 +369,7 @@ final class ManagerWindowController: NSWindowController, NSToolbarDelegate, NSTo
     private func openCompactScreen(for device: InventoryDevice) {
         screens.prepareCompactWindow(for: device)
         if screens.screen(for: device.id) == nil {
-            if !model.openingDeviceIDs.contains(device.id) { model.openScreen(for: device) }
+            if !model.operations.isOpening(device.id) { model.openScreen(for: device) }
             requestPresentation(.compact)
             screens.prepareCompactWindow(for: device)
         } else {

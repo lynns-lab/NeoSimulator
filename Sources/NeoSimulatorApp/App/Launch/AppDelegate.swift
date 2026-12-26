@@ -527,7 +527,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     #if DEBUG
     private func resetOnboarding() {
-        guard !model.isBusy, !quitting, onboardingWindow == nil else { return }
+        guard !model.operations.isBusy, !quitting, onboardingWindow == nil else { return }
         hostPreferenceAccess.reset()
         settingsWindow?.close()
         Task {
@@ -597,7 +597,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func restartForFrameworkChange() {
-        guard !model.isBusy, !quitting, model.frameworks.needsRestart else { return }
+        guard !model.operations.isBusy, !quitting, model.frameworks.needsRestart else { return }
         restartsAfterQuitting = true
         quitKeepingDevicesRunning = true
         _ = requestQuit(asking: false)

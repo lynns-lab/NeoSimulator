@@ -22,7 +22,7 @@ final class SimulatorDevicesMenu: NSMenu, NSMenuDelegate {
         menu.items = SimulatorDeviceMenu.items(for: model.devices, hasWindow: hasWindow,
                                                action: #selector(openDevice(_:)), target: self)
         if menu.items.isEmpty {
-            let item = NSMenuItem(title: model.isBusy ? model.activity : "No Simulators", action: nil, keyEquivalent: "")
+            let item = NSMenuItem(title: model.operations.isBusy ? model.operations.activity : "No Simulators", action: nil, keyEquivalent: "")
             item.isEnabled = false
             menu.addItem(item)
         }

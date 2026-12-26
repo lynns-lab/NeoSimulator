@@ -113,7 +113,7 @@ extension ManagerModelTests {
         #expect(await events.next() == .manage(.start, [stopped.id]))
         await source.setDevices([simulator()])
         await source.completeManagement(.start)
-        try await wait { model.managingDeviceIDs.isEmpty }
+        try await wait { model.operations.managingDeviceIDs.isEmpty }
         #expect(!device.inventory.supports(.forceShutdown))
 
         records.record = .init(identifier: "core-record", udid: "same-udid", reality: "simulated",
@@ -671,7 +671,7 @@ extension ManagerModelTests {
         }
         await source.completeManagement(rename)
         let services = try #require(manager.registry.device(for: device.id)?.backgroundServices)
-        try await wait(timeout: .seconds(5)) { manager.managingDeviceIDs.isEmpty && services.isChanging }
+        try await wait(timeout: .seconds(5)) { manager.operations.managingDeviceIDs.isEmpty && services.isChanging }
         #expect(await events.next() == .readServices(device.id))
         await source.completeServiceRead(disabled: [])
         #expect(await events.next() == .changeServices(device.id))

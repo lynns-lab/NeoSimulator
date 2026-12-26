@@ -48,7 +48,7 @@ extension ManagerModelTests {
         #expect(await events.next() == .inventory)
         try await wait { status.rootView.content == .loading && !status.isHidden }
         await source.completeInventoryRead()
-        try await wait { !model.isBusy && status.rootView.content == .empty }
+        try await wait { !model.operations.isBusy && status.rootView.content == .empty }
         model.inventoryObservationFailed(ManagerModelSource.Failure.unavailable)
         try await wait {
             if case .failure = status.rootView.content { return true }
@@ -93,7 +93,7 @@ extension ManagerModelTests {
                 .contains { !$0.isHidden }
         }
         switching.continuation.finish()
-        try await wait { !model.isBusy && banner.isHidden }
+        try await wait { !model.operations.isBusy && banner.isHidden }
     }
 
     @Test func theDisplayHostPickerIsExplicitAndDirectHubLaunchesDoNotSelectIt() async throws {
@@ -104,13 +104,13 @@ extension ManagerModelTests {
             manager: manager, preferences: SimulatorPreferences(),
             frameworks: manager.frameworks, restart: {})
         settings.preferredHost = .deviceHub
-        try await wait { !manager.isBusy }
+        try await wait { !manager.operations.isBusy }
         #expect(await source.selectedHosts == [.deviceHub])
         manager.openDeviceHub(xcodeURL: URL(filePath: "/Applications/Test Xcode.app"))
-        try await wait { !manager.isBusy }
+        try await wait { !manager.operations.isBusy }
         #expect(await source.selectedHosts == [.deviceHub])
         settings.preferredHost = .neo
-        try await wait { !manager.isBusy }
+        try await wait { !manager.operations.isBusy }
         #expect(await source.selectedHosts == [.deviceHub, .neo])
         try await manager.prepareForQuit()
     }
@@ -140,7 +140,9 @@ extension ManagerModelTests {
         #expect(source.cancelledOpenIDs == [clean.id, failing.id])
         await source.completeOpen(for: clean.id)
         await source.failOpen()
-        try await wait { manager.openingDeviceIDs.isEmpty && reports.count == 1 }
+        try await wait {
+            !manager.operations.isOpening(clean.id) && !manager.operations.isOpening(failing.id) && reports.count == 1
+        }
         takeovers.end(first, failure: nil)
         takeovers.end(second, failure: nil)
         #expect(reports == ["Unavailable", "Simulator is now displaying the simulators."])
@@ -607,7 +609,7 @@ extension ManagerModelTests {
         let outline = try #require(fields.compactMap { $0 as? NSOutlineView }.first)
         #expect(model.canViewScreen(.remote(a)))
         #expect(NSApp.sendAction(try #require(outline.doubleAction), to: outline.target, from: outline))
-        #expect(model.openingDeviceIDs.isEmpty)
+        #expect(!model.operations.isOpening(aID))
         await pane.waitForScreenMoves()
         compactIntent = main.presentationIntent
         let aRow = outline.selectedRow
@@ -660,7 +662,7 @@ extension ManagerModelTests {
             })
         }
         func restart(fromMenuOf row: Int) async throws {
-            try await wait { model.managingDeviceIDs.isEmpty }
+            try await wait { model.operations.managingDeviceIDs.isEmpty }
             main.sidebar.updateDeviceMenu(for: row)
             menu.performActionForItem(at: try #require(menu.items.firstIndex { $0.title == "Restart" }))
         }
@@ -703,7 +705,7 @@ extension ManagerModelTests {
         #expect(await events.next() == .open(second.id))
         #expect(main.selectedIdentifiers == [first.id])
         await source.completeOpen(for: second.id)
-        try await wait { model.openingDeviceIDs.isEmpty }
+        try await wait { !model.operations.isOpening(second.id) }
         previewWindow.close()
         try await model.quitRenderer(keepingDevicesRunning: true)
     }
@@ -740,7 +742,7 @@ extension ManagerModelTests {
         #expect(await source.lastOpenBootIfNeeded == true)
         await source.completeOpen(for: first.id)
         await source.completeOpen(for: second.id)
-        try await wait { !model.isBusy }
+        try await wait { !model.operations.isBusy }
         main.selectDevice(first.id)
         let navigation = NSMenu()
         main.deviceActions.populate(navigation, devices: [second])
@@ -752,7 +754,7 @@ extension ManagerModelTests {
         #expect(await events.next() == .open(second.id))
         #expect(main.selectedIdentifiers == [first.id])
         await source.completeOpen(for: second.id)
-        try await wait { !model.isBusy }
+        try await wait { !model.operations.isBusy }
         previewWindow.close()
         try await model.quitRenderer(keepingDevicesRunning: true)
     }
@@ -842,7 +844,7 @@ extension ManagerModelTests {
         let compact = try #require(app.screens.compactWindow(for: device.id))
         #expect(compact.isVisible && app.screens.compactScreen(for: device.id) == nil)
         #expect(compact.frame.width / compact.frame.height < 0.53, "Initial compact frame: \(compact.frame)")
-        #expect(model.openingDeviceIDs.contains(device.id))
+        #expect(model.operations.isOpening(device.id))
         while let event = await events.next() {
             if event == .open(device.id) { break }
         }
@@ -853,7 +855,7 @@ extension ManagerModelTests {
         } else {
             await source.failOpen()
         }
-        try await wait { !model.isBusy }
+        try await wait { !model.operations.isBusy }
         if !closesWhileOpening {
             #expect(compact.isVisible)
             let labels = inspectorViews(try #require(compact.contentView)).compactMap { $0 as? NSTextField }
@@ -1397,7 +1399,7 @@ extension ManagerModelTests {
         #expect(await events.next() == .manage(.forceShutdown, targets.map(\.id)))
         let first = try #require(await cleanupEvents.next())
         #expect(first.0 == targets[0].id)
-        #expect(manager.managingDeviceIDs == Set(targets.map(\.id)))
+        #expect(manager.operations.managingDeviceIDs == Set(targets.map(\.id)))
         first.1.resume(throwing: HostOperationError.io("cleanup-fixture", "Recording could not be saved"))
         let second = try #require(await cleanupEvents.next())
         #expect(second.0 == targets[1].id)

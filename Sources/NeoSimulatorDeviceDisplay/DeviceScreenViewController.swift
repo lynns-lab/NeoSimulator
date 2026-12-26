@@ -190,7 +190,7 @@ package final class DeviceScreenViewController: NSViewController, NSMenuItemVali
 
     private func updateViewScreen() {
         let device = previewDevice.flatMap { model.inventory(for: $0.id) }
-        let isOpening = device.map { model.openingDeviceIDs.contains($0.id) } == true
+        let isOpening = device.map { model.operations.isOpening($0.id) } == true
         let isShutdown: Bool
         if case .simulator(let simulator)? = device { isShutdown = simulator.state == .shutDown } else { isShutdown = false }
         let needsPairing = device.map(model.needsHostPairing) == true

@@ -22,7 +22,7 @@ struct DebugSettingsView: View {
         Form {
             Section("Onboarding") {
                 Button("Reset Onboarding…", role: .destructive, action: resetOnboarding)
-                    .disabled(model.isBusy)
+                    .disabled(model.operations.isBusy)
             }
         }
         .formStyle(.grouped)

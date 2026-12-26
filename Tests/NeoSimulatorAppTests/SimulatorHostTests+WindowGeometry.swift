@@ -76,7 +76,7 @@ extension SimulatorHostTests {
         #expect(await events.next() == .open(devices[2].id))
         await source.completeOpen()
         try await wait(timeout: .seconds(5)) {
-            !model.isBusy
+            !model.operations.isBusy
         }
         let selected = showsCompactDeviceInMain ? devices[1].id : devices[2].id
         let pane = main.deviceScreenViewController
@@ -94,7 +94,7 @@ extension SimulatorHostTests {
         #expect(await events.next() == .open(devices[1].id))
         await source.completeOpen()
         try await wait(timeout: .seconds(5)) {
-            !model.isBusy
+            !model.operations.isBusy
         }
         #expect(compactPresentations == [ids[1], ids[1]])
     }

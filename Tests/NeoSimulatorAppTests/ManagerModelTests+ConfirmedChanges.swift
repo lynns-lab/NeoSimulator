@@ -49,15 +49,15 @@ extension ManagerModelTests {
             try await wait(timeout: .seconds(5)) { window.attachedSheet != nil && window.attachedSheet !== sheet }
             window.endSheet(try #require(window.attachedSheet), returnCode: .alertFirstButtonReturn)
         }
-        try await wait(timeout: .seconds(5)) { !manager.managingDeviceIDs.isEmpty }
-        try #require(manager.managingDeviceIDs == [first.id])
+        try await wait(timeout: .seconds(5)) { !manager.operations.managingDeviceIDs.isEmpty }
+        try #require(manager.operations.managingDeviceIDs == [first.id])
         #expect(selectedPanel === (sheet as? NSSavePanel))
         #expect(await events.next() == .inspect(first.id))
         let command = try #require(await source.inspectorCommands.last).arguments
         #expect(command.starts(with: change.command))
         #expect(command.contains("first-device") && !command.contains("second-device"))
         await source.failInspectorRead()
-        try await wait(timeout: .seconds(5)) { manager.managingDeviceIDs.isEmpty }
+        try await wait(timeout: .seconds(5)) { manager.operations.managingDeviceIDs.isEmpty }
         controller.update(device: nil, isManaging: false, isVisible: true)
     }
 
@@ -71,7 +71,7 @@ extension ManagerModelTests {
         try await wait(timeout: .seconds(5)) { !failures.isEmpty }
         #expect(failures == ["first-device: This device is no longer available."])
         #expect(await source.inspectorCommands.allSatisfy { !$0.arguments.contains("uninstall") })
-        try await wait(timeout: .seconds(5)) { manager.managingDeviceIDs.isEmpty }
+        try await wait(timeout: .seconds(5)) { manager.operations.managingDeviceIDs.isEmpty }
         controller.update(device: nil, isManaging: false, isVisible: true)
     }
 

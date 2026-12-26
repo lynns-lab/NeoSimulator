@@ -64,7 +64,7 @@ extension ManagerModelTests {
             inspectorViews(compact.view).compactMap { $0 as? NSButton }.first { $0.title == "Pair" })
         compactPair.performClick(nil)
         try await wait { attempts == 1 }
-        #expect(!manager.canPairWithHost(device) && manager.managingDeviceIDs.contains(device.id))
+        #expect(!manager.canPairWithHost(device) && manager.operations.isManaging(device.id))
         resume.continuation.yield(())
         try await wait { manager.canPairWithHost(device) }
         #expect(button.title == "Pair")
@@ -134,14 +134,14 @@ extension ManagerModelTests {
         try await wait { window.attachedSheet == nil }
         #expect(failures.isEmpty)
         if !waitingForPIN {
-            #expect(!nativeFinished && manager.managingDeviceIDs.contains(device.id))
+            #expect(!nativeFinished && manager.operations.isManaging(device.id))
             #expect(!manager.canPairWithHost(device))
             nativeReply?.resume()
             nativeReply = nil
             try await wait { nativeFinished }
             #expect(window.attachedSheet == nil)
         }
-        try await wait { !manager.managingDeviceIDs.contains(device.id) }
+        try await wait { !manager.operations.isManaging(device.id) }
         if !quitting {
             #expect(manager.canPairWithHost(device))
             try await manager.quitRenderer(keepingDevicesRunning: true)
@@ -209,9 +209,9 @@ extension ManagerModelTests {
         interest.release()
         await source.completeServiceRead(disabled: [])
         if next != .deviceHub { #expect(await events.next() == .deviceHub) }
-        try await wait { !manager.isBusy }
+        try await wait { !manager.operations.isBusy }
         manager.deviceHubDidExit(xcodeURL: xcode)
-        try await wait { !manager.isBusy }
+        try await wait { !manager.operations.isBusy }
         #expect(await source.sessionEvents.contains("resume"))
         try await manager.prepareForQuit()
     }
@@ -223,7 +223,7 @@ extension ManagerModelTests {
         manager.deviceHubDidExit(xcodeURL: URL(filePath: "/Applications/Test Xcode.app"))
         #expect(await !source.sessionEvents.contains("resume"))
         manager.resumeAfterCancelledQuit()
-        try await wait { !manager.isBusy }
+        try await wait { !manager.operations.isBusy }
         #expect(await source.sessionEvents.filter { $0 == "resume" }.count == 1)
         try await manager.prepareForQuit()
     }
@@ -356,7 +356,7 @@ extension ManagerModelTests {
             let unpair = try #require(menu.items.first { $0.title == "Unpair…" })
             #expect(NSApp.sendAction(try #require(unpair.action), to: unpair.target, from: unpair))
             let sheet = try #require(window.attachedSheet)
-            #expect(manager.managingDeviceIDs.isEmpty)
+            #expect(manager.operations.managingDeviceIDs.isEmpty)
             let content = try #require(sheet.contentView)
             let cancel = try #require(
                 inspectorViews(content).compactMap { $0 as? NSButton }.first { $0.title == "Cancel" })
@@ -460,7 +460,7 @@ extension ManagerModelTests {
         try await main.presentConnectedScreen(aID, purpose: .requested)
         model.setDeviceSetting(.appearance(.dark), for: bID)
         #expect(await events.next() == .write(bID))
-        #expect(!model.isBusy)
+        #expect(!model.operations.isBusy)
         model.openScreen(for: .remote(a))
         if selectsAnotherDevice {
             let content = try #require(main.window?.contentView)
@@ -476,7 +476,7 @@ extension ManagerModelTests {
         }
         await source.completeWrite()
         try await wait(timeout: .seconds(5)) {
-            !model.isBusy && bController.isEmbedded == selectsAnotherDevice
+            !model.operations.isBusy && bController.isEmbedded == selectsAnotherDevice
                 && aController.isEmbedded != selectsAnotherDevice
         }
         #expect(main.selectedIdentifiers == [selectsAnotherDevice ? bID : aID])
@@ -652,13 +652,13 @@ extension ManagerModelTests {
         await source.setDevices([phone(), watch("Renamed Companion")])
         await source.completeOpen()
         try await wait(timeout: .seconds(5)) {
-            !manager.isBusy && manager.activePairedDevice(for: phone().id)?.name == "Renamed Companion"
+            !manager.operations.isBusy && manager.activePairedDevice(for: phone().id)?.name == "Renamed Companion"
         }
         await source.setDevices([phone(active: false), watch("Renamed Companion")])
         await manager.refresh()
         #expect(manager.activePairedDevice(for: phone().id) == nil)
         manager.openActivePairedDevice(for: phone().id)
-        #expect(!manager.isBusy)
+        #expect(!manager.operations.isBusy)
         await source.setDevices([phone(state: .shutDown), watch("Renamed Companion")])
         await manager.refresh()
         #expect(manager.activePairedDevice(for: phone().id) == nil)
