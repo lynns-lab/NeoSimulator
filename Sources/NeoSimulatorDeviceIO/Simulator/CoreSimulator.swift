@@ -121,7 +121,7 @@ package final class CoreSimulatorInterface: @unchecked Sendable {
             on: serviceClass)
         profileMonitor = try await runtime.resolve(
             .objc(.method("profileMonitor", as: (() -> AnyObject?).self)), on: serviceClass)
-        let monitor = try requireClass("SimProfilesPathMonitor")
+        let monitor: AnyClass = try requireClass("SimProfilesPathMonitor")
         profileMonitorQueue = try await runtime.resolve(
             .objc(.method("monitorQueue", as: (() -> DispatchQueue).self)), on: monitor)
         parentMonitorSources = try await runtime.resolve(

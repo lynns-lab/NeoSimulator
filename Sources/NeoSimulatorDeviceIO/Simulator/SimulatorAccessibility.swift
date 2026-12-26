@@ -244,7 +244,7 @@ struct SimulatorAccessibilityReader {
     ) throws -> SimulatorAccessibilityElement? {
         // An element that lists one of its ancestors would never end the read.
         guard let identity = try identity(object), !ancestors.contains(identity),
-            var (element, children) = try description(of: object, identity: identity, withChildren: descending)
+            case (var element, let children)? = try description(of: object, identity: identity, withChildren: descending)
         else { return nil }
         ancestors.insert(identity)
         defer { ancestors.remove(identity) }
