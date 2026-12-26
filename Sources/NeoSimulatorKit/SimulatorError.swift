@@ -26,10 +26,13 @@ public enum SimulatorError: LocalizedError, Sendable {
         }
     }
 
-    /// What to do about a ``conflict(_:)``, or `nil` for other cases.
+    /// How to resolve a conflict or recover from a failure whose underlying error suggests a next step.
     public var recoverySuggestion: String? {
-        if case .conflict = self { "Close the other display app, then try again." }
-        else { nil }
+        switch self {
+        case .conflict: "Close the other display app, then try again."
+        case .failed(_, let error): (error as? any LocalizedError)?.recoverySuggestion
+        default: nil
+        }
     }
 
     /// What lower layers' `error` means to a caller of the public API, keeping `error` underneath.

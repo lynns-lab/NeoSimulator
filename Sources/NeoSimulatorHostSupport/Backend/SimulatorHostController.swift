@@ -633,7 +633,14 @@ package actor SimulatorHostController {
             }
             throw CancellationError()
         } catch {
-            throw HostOperationError.temporary(launchesRenderer ? "neo-host-launch-partial-success" : "renderer-device-launch", error.localizedDescription)
+            let failure = error as? any LocalizedError
+            let recovery = failure?.recoverySuggestion
+            let message = error.localizedDescription
+            // The host gives this alert a generic title. Keep the cause beside its recovery instructions.
+            throw HostOperationError(category: .temporary,
+                identifier: launchesRenderer ? "neo-host-launch-partial-success" : "renderer-device-launch",
+                message: message, failureReason: failure?.failureReason ?? (recovery == nil ? nil : message),
+                recoverySuggestion: recovery)
         }
     }
 

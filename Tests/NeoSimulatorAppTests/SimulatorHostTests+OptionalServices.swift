@@ -534,8 +534,38 @@ extension SimulatorHostTests {
         try await wait { source.followers == 0 }
 
         source.current = nil
-        await #expect(throws: DeviceIOError.self) { _ = try await discovery.record(limit: .milliseconds(20)) }
+        let timeout = try await #require(throws: DeviceIOError.self) { _ = try await discovery.record(limit: .milliseconds(20)) }
         try await wait { source.followers == 0 }
+
+        let device = DeviceInventoryID.simulator(udid: "device-id", deviceSetPath: nil)
+        let renderer = RendererRegistration(processIdentifier: getpid(), applicationPath: "/Renderer.app",
+            xcodePath: "/Xcode.app", sessionIdentifier: "session", deviceIdentifiers: [device])
+        let center = NotificationCenter()
+        let waiter = RendererDeviceRequestWaiter(acknowledgements: center, send: { request, _ in
+            center.post(name: .init("dev.lynnswap.NeoSimulator.RendererOpened"), object: request["requestIdentifier"],
+                        userInfo: ["udid": "device-id"])
+        })
+        let failure = try await #require(throws: HostOperationError.self) {
+            try await SimulatorHostController.openRendererDevice(device, in: renderer, bootIfNeeded: false,
+                launchesRenderer: false, makeWaiter: { waiter }) { throw SimulatorError(mapping: timeout) }
+        }
+        let alert = SimulatorHostFailure(failure)
+        #expect(alert.failureReason == timeout.localizedDescription)
+        #expect(alert.recoverySuggestion?.contains("CoreDeviceService") == true)
+        #expect(alert.recoverySuggestion?.contains("Xcode") == true)
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func cancellingAScreenDuringAHeldRecordReadDoesNotReportATimeout() async throws {
+        let reads = HeldCalls<RecordFixture?>()
+        defer { reads.finish(.success(nil)) }
+        let source = RecordSourceFixture()
+        source.heldReads = reads
+        let discovery = CoreDeviceRecordDiscovery(source: source)
+        let opening = Task.immediate { try await discovery.record(limit: .milliseconds(500)) }
+        try await wait { reads.isHolding }
+        opening.cancel()
+        await #expect(throws: CancellationError.self) { _ = try await opening.value }
     }
 
     @Test func serviceStatusSaysWhatTheServicesSay() {
