@@ -51,9 +51,6 @@ func loadTestRuntime() async throws -> SimulatorPresentationRuntime {
 }
 
 @MainActor
-func noOtherHostIsDisplaying() -> Bool { HostConflictMonitor().conflictingHostName == nil }
-
-@MainActor
 final class TestAppResizeTransport: AppResizeTransport {
     let lease = TestAppResizeLease()
     let eligibilityUpdates = AsyncThrowingStream<AppResizeEligibility, any Error>.makeStream()

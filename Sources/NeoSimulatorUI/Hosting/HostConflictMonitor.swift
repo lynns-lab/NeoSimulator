@@ -6,15 +6,18 @@ import os
 package final class HostConflictMonitor: HostConflictChecking {
     private let observedConflict = OSAllocatedUnfairLock<String?>(initialState: nil)
     private let notificationCenter: NotificationCenter
+    private let runningApplications: (String) -> [NSRunningApplication]
     private let allowsDeviceHub: @Sendable (pid_t, URL?) -> Bool
     private var observer: (any NSObjectProtocol)?
     package var onConflict: (() -> Void)?
 
     package init(
         notificationCenter: NotificationCenter = NSWorkspace.shared.notificationCenter,
+        runningApplications: @escaping (String) -> [NSRunningApplication] = NSRunningApplication.runningApplications(withBundleIdentifier:),
         allowsDeviceHub: @escaping @Sendable (pid_t, URL?) -> Bool = { _, _ in false }
     ) {
         self.notificationCenter = notificationCenter
+        self.runningApplications = runningApplications
         self.allowsDeviceHub = allowsDeviceHub
         let observedConflict = observedConflict
         observer = notificationCenter.addObserver(
@@ -37,7 +40,7 @@ package final class HostConflictMonitor: HostConflictChecking {
     package var conflictingHostName: String? {
         if let recorded = observedConflict.withLock({ $0 }) { return recorded }
         for identifier in ["com.apple.dt.Devices", "com.apple.iphonesimulator"] {
-            if NSRunningApplication.runningApplications(withBundleIdentifier: identifier).contains(where: {
+            if runningApplications(identifier).contains(where: {
                 identifier != "com.apple.dt.Devices" || !allowsDeviceHub($0.processIdentifier, $0.bundleURL)
             }) {
                 return Self.conflictName(for: identifier)

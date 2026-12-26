@@ -474,14 +474,14 @@ extension SimulatorHostTests {
     }
 
     /// A real host in this process, with no device and no window. It stops as a public context's does.
-    @Test(.enabled("Another host would refuse this one.") { await noOtherHostIsDisplaying() })
+    @Test
     func stoppingDoesNotWaitOnAHeldRecordingOutlivesItWithItsFilesNamedAndTheNextStopReturnsItsLateFailure() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
         let lane = HeldCaptureLane(passing: 1)
         let store = RecordingStore(lane: lane, finishLimit: .milliseconds(50))
-        let host = try SimulatorScreenHost(runtime: try await makeRuntime().io, conflicts: HostConflictMonitor(), inProcess: true,
+        let host = try SimulatorScreenHost(runtime: try await makeRuntime().io, inProcess: true,
                                            recordings: store)
         var reported: [String] = []
         host.onError = { reported.append($0.localizedDescription) }
