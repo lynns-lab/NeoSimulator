@@ -531,11 +531,13 @@ extension SimulatorHostTests {
         try await wait { !controller.session.isBusy && (busy || controller.session.orientation == .portrait) }
         #expect(window.frame == frame)
         if busy {
-            if mode == "landscape" {
-                display.naturalSize = NSSize(width: 844, height: 390)
-                display.guestInterfaceAngle = 90
-            } else { display.guestInterfaceAngle = 0 }
+            display.guestInterfaceAngle = mode == "landscape" ? 90 : 0
             #expect(controller.session.followGuestInterfaceOrientation(enabled: true))
+            if mode == "landscape" {
+                display.takeScreenSize(NSSize(width: 844, height: 390))
+                let content = try #require(controller.presentationViewController.view as? any DisplayContentView)
+                #expect(WindowScale.matches(display.renderScale, display.scale(for: content.availableDisplaySize)))
+            }
             #expect(window.frame == frame)
         }
         if mode != "rotate-before-retry" && mode != "landscape" {
@@ -611,6 +613,7 @@ extension SimulatorHostTests {
         _ = NSApplication.shared
         let display = TestDisplay()
         display.naturalSize = NSSize(width: 320, height: 500)
+        display.bezel = NSSize(width: 20, height: 20)
         let controller = try makeController(display, features: [])
         defer { controller.invalidate() }
         let controls = DeviceCanvasControls()
@@ -632,6 +635,10 @@ extension SimulatorHostTests {
         controls.update(supports: { _ in true }, isEnabled: { _ in true }, recordingTitle: "Stop Recording",
                         recordingStartDate: Date.now.addingTimeInterval(-10))
         #expect(window.frame == frame)
+        let scale = display.renderScale
+        controller.setDeviceBezelVisible(false)
+        controller.setDeviceBezelVisible(true)
+        #expect(display.renderScale == scale)
     }
 
     @Test func anUntouchedPreviewRestoresTheSavedWindowGeometry() throws {

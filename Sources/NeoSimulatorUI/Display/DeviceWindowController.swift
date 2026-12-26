@@ -558,8 +558,9 @@ package final class DeviceWindowController: NSWindowController, DevicePresentati
             else if self.display.usesNativeCanvas, !self.isSizingWindow { self.displayGeometryChanged() }
         }
         fitting.onNaturalSizeChange = { [weak self] in
-            guard let self, self.isEmbedded else { return }
-            self.updateEmbeddedScale()
+            guard let self else { return }
+            if self.isEmbedded { self.updateEmbeddedScale() }
+            else if self.preservesPreviewFrame { self.resizeDisplay() }
         }
         content.canvasControls = canvasControls
         presentationViewController.view = content
@@ -910,6 +911,7 @@ package final class DeviceWindowController: NSWindowController, DevicePresentati
 
     /// Changes the bezel while preserving display scale.
     package func setDeviceBezelVisible(_ visible: Bool) {
+        if !isEmbedded, !display.usesNativeCanvas, !isFullScreen { preservesPreviewFrame = false }
         display.setChromeVisible(visible)
         bezelChanged()
         if isEmbedded { updateEmbeddedScale() }
