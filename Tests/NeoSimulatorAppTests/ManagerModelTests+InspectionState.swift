@@ -408,7 +408,7 @@ extension ManagerModelTests {
         let application = URL(fileURLWithPath: "/fixture/Dropped.app")
         #expect(!model.canInstallApplications(on: listing.id))
         model.installApplications(at: [application], on: listing.id)
-        #expect(model.managingDeviceIDs.isEmpty)
+        #expect(model.operations.managingDeviceIDs.isEmpty)
 
         try #require(model.canInstallApplications(on: phone.id))
         await source.holdInspectorReads()
@@ -418,9 +418,9 @@ extension ManagerModelTests {
         #expect(command.source == .coreDevice)
         #expect(command.arguments.starts(with: ["device", "install", "app", application.path, "--device", "Phone"]))
         // The inspector shows the same operation as in progress, and a second drop waits for it.
-        #expect(model.managingDeviceIDs == [phone.id] && !model.canInstallApplications(on: phone.id))
+        #expect(model.operations.managingDeviceIDs == [phone.id] && !model.canInstallApplications(on: phone.id))
         await source.failInspectorRead()
-        try await wait(timeout: .seconds(5)) { model.managingDeviceIDs.isEmpty }
+        try await wait(timeout: .seconds(5)) { model.operations.managingDeviceIDs.isEmpty }
         #expect(failures == ["Phone: No files were imported.\n\nDropped.app: Install Application: Unavailable"])
         #expect(model.canInstallApplications(on: phone.id))
     }
@@ -503,9 +503,9 @@ extension ManagerModelTests {
         var events = source.events.makeAsyncIterator()
         let pair = try #require(actions.first)
         #expect(NSApp.sendAction(try #require(pair.action), to: pair.target, from: pair))
-        try #require(manager.managingDeviceIDs == identifiers)
+        try #require(manager.operations.managingDeviceIDs == identifiers)
         #expect(await events.next() == .manage(.pair, [phone.inventoryID, watch.inventoryID]))
-        try await wait { manager.managingDeviceIDs.isEmpty }
+        try await wait { manager.operations.managingDeviceIDs.isEmpty }
 
         let pairedPhone = device("phone", family: "iPhone", pairs: ["pair"])
         let linkedWatch = device("unpaired-watch", pairs: ["pair"])
@@ -517,11 +517,11 @@ extension ManagerModelTests {
         await manager.refresh()
         // A menu that predates the pairing must recheck this Watch before acting.
         #expect(NSApp.sendAction(try #require(pair.action), to: pair.target, from: pair))
-        #expect(manager.managingDeviceIDs.isEmpty)
+        #expect(manager.operations.managingDeviceIDs.isEmpty)
         deviceActions.populate(context, devices: [.simulator(pairedPhone)], includesViewScreen: false, window: origin)
         let unpair = try #require(context.items.first { $0.title == "Unpair unpaired-watch…" })
         #expect(NSApp.sendAction(try #require(unpair.action), to: unpair.target, from: unpair))
-        #expect(manager.managingDeviceIDs.isEmpty)
+        #expect(manager.operations.managingDeviceIDs.isEmpty)
         let sheet = try #require(origin.attachedSheet)
         let content = try #require(sheet.contentView)
         let confirm = try #require(
@@ -529,7 +529,7 @@ extension ManagerModelTests {
                 .first { $0.title == "Unpair" })
         confirm.performClick(nil)
         #expect(await events.next() == .manage(.unpairCompanion(["pair"]), [watch.inventoryID]))
-        try await wait { origin.attachedSheet == nil && manager.managingDeviceIDs.isEmpty }
+        try await wait { origin.attachedSheet == nil && manager.operations.managingDeviceIDs.isEmpty }
         deviceActions.populate(context, devices: [.simulator(linkedWatch)], includesViewScreen: false, window: origin)
         #expect(context.items.contains { $0.title == "Unpair phone…" })
         #expect(!context.items.contains { $0.title == "Pair iPhone…" })
@@ -549,13 +549,13 @@ extension ManagerModelTests {
         let acceptedRequests = await source.managementRequests
         pendingConfirm.performClick(nil)
         try await wait { origin.attachedSheet == nil }
-        #expect(manager.managingDeviceIDs.isEmpty)
+        #expect(manager.operations.managingDeviceIDs.isEmpty)
         #expect(await source.managementRequests == acceptedRequests)
 
         await source.setDevices([phone, watch].map(InventoryDevice.simulator))
         await manager.refresh()
         #expect(NSApp.sendAction(try #require(unpair.action), to: unpair.target, from: unpair))
-        #expect(origin.attachedSheet == nil && manager.managingDeviceIDs.isEmpty)
+        #expect(origin.attachedSheet == nil && manager.operations.managingDeviceIDs.isEmpty)
     }
 
     @Test func openingASimulatorRetriesItsFailedPostureAfterPresentationSucceeds() async throws {
@@ -576,10 +576,10 @@ extension ManagerModelTests {
         #expect(requested == [device.id])
         #expect(await events.next() == .open(device.id))
         manager.setOpenDeviceScreens([device.id])
-        #expect(manager.isBusy && manager.devicePostures.isEmpty)
+        #expect(manager.operations.isBusy && manager.devicePostures.isEmpty)
         await source.completeOpen()
         #expect(await postureEvents.next() == .observing(device.id))
-        #expect(!manager.isBusy)
+        #expect(!manager.operations.isBusy)
         let failed = try #require(manager.devicePostures[device.id])
         postures.failCurrentObservation()
         #expect(await postureEvents.next() == .stopped(device.id))
@@ -596,8 +596,8 @@ extension ManagerModelTests {
         #expect(await events.next() == .open(device.id))
         #expect(manager.devicePostures[device.id] === failed)
         await source.completeOpen()
-        for _ in 0..<200 where manager.isBusy { try await Task.sleep(for: .milliseconds(10)) }
-        try #require(!manager.isBusy && manager.devicePostures[device.id] !== failed)
+        for _ in 0..<200 where manager.operations.isBusy { try await Task.sleep(for: .milliseconds(10)) }
+        try #require(!manager.operations.isBusy && manager.devicePostures[device.id] !== failed)
         #expect(await postureEvents.next() == .observing(device.id))
         #expect(failed.state == .stopped && manager.devicePostures[device.id]?.canSelect == true)
         #expect(postures.identifiers == [device.id, device.id])
@@ -749,8 +749,8 @@ extension ManagerModelTests {
         await manager.simulatorInventoryDidChange()
         #expect(manager.devicePostures.isEmpty && postures.identifiers == [device.id])
         await source.completeManagement(.restart)
-        for _ in 0..<200 where !manager.managingDeviceIDs.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
-        #expect(manager.managingDeviceIDs.isEmpty)
+        for _ in 0..<200 where !manager.operations.managingDeviceIDs.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(manager.operations.managingDeviceIDs.isEmpty)
         #expect(manager.devicePostures.isEmpty && postures.identifiers == [device.id])
         manager.setOpenDeviceScreens([device.id])
         #expect(await postureEvents.next() == .observing(device.id))
@@ -779,10 +779,17 @@ extension ManagerModelTests {
         #expect(await events.next() == .open(decoded.deviceID))
         #expect(await source.lastOpenXcodeURL == xcode)
         #expect(!presented)
+        // Finishing the first restore must leave a second restore of the same screen cancellable.
+        manager.restoreScreen(decoded) { Issue.record("Presented a cancelled restoration") }
         await source.completeOpen()
         await presentationEvents.next()
-        try await manager.quitRenderer(keepingDevicesRunning: true)
         #expect(presented)
+        #expect(await events.next() == .open(decoded.deviceID))
+        #expect(manager.operations.isOpening(decoded.deviceID))
+        manager.cancelPendingOpens()
+        #expect(source.cancelledOpenIDs == [decoded.deviceID])
+        await source.completeOpen()
+        try await manager.quitRenderer(keepingDevicesRunning: true)
     }
 
     @Test func onboardingDefersInitialURLsUntilAccessIsGranted() async throws {
@@ -810,7 +817,7 @@ extension ManagerModelTests {
             xcodeURL: URL(fileURLWithPath: "/Xcode.app"), presentation: .compact)
         app.applicationWillFinishLaunching(Notification(name: NSApplication.willFinishLaunchingNotification))
         app.application(NSApp, open: [restoration.url])
-        #expect(!app.model.isBusy && app.model.openingDeviceIDs.isEmpty)
+        #expect(!app.model.operations.isBusy && !app.model.operations.isOpening(restoration.deviceID))
         #expect(app.mainWindow == nil && selections == 0)
         #expect(await source.sessionEvents.isEmpty)
         app.startManager()
@@ -862,7 +869,7 @@ extension ManagerModelTests {
             app.startManager()
         } else {
             app.startManager()
-            try await wait { app.mainWindow != nil && !app.model.isBusy }
+            try await wait { app.mainWindow != nil && !app.model.operations.isBusy }
             if delivery == "during nested confirmations" {
                 let ask = try #require(URL(string: "neosimulator://quit?ask=true"))
                 RunLoop.main.perform(inModes: [.modalPanel]) {
@@ -879,7 +886,7 @@ extension ManagerModelTests {
                 app.application(application, open: [changeHost])
             }
         }
-        try await wait { requestedInTask != nil && !app.model.isBusy }
+        try await wait { requestedInTask != nil && !app.model.operations.isBusy }
         #expect(requestedInTask == false)
         #expect(await source.selectedHosts.isEmpty)
         try await app.model.quitRenderer(keepingDevicesRunning: true)
@@ -936,7 +943,7 @@ extension ManagerModelTests {
         #expect(await events.next() == .manage(.shutdown, [device.id]))
         manager.openScreen(for: other)
         #expect(await events.next() == .open(other.id))
-        #expect(manager.isBusy)
+        #expect(manager.operations.isBusy)
         #expect(!manager.canManage(.erase, deviceIDs: [other.id]))
         #expect(manager.canManage(.forceShutdown, deviceIDs: [device.id]))
         manager.manage(.forceShutdown, devices: [device])
@@ -945,9 +952,9 @@ extension ManagerModelTests {
         let changes = AsyncStream<Set<DeviceInventoryID>>.makeStream()
         var changed = changes.stream.makeAsyncIterator()
         withObservationTracking {
-            _ = manager.managingDeviceIDs
+            _ = manager.operations.managingDeviceIDs
         } onChange: {
-            Task { @MainActor in changes.continuation.yield(manager.managingDeviceIDs) }
+            Task { @MainActor in changes.continuation.yield(manager.operations.managingDeviceIDs) }
         }
         await source.completeManagement(.shutdown)
         #expect(await changed.next() == [device.id])
@@ -955,7 +962,7 @@ extension ManagerModelTests {
         await source.completeManagement(.forceShutdown)
         await source.completeOpen()
         try await manager.quitRenderer(keepingDevicesRunning: true)
-        #expect(manager.managingDeviceIDs.isEmpty)
+        #expect(manager.operations.managingDeviceIDs.isEmpty)
     }
 
     @Test func aStalledAcceptedChangeCannotHoldAQuitAndIsReportedAsUnknown() async throws {
@@ -1000,7 +1007,7 @@ extension ManagerModelTests {
         #expect(manager.canManage(.restart, deviceIDs: [second.id]))
         manager.manage(.restart, devices: [second, remote])
         #expect(await events.next() == .manage(.restart, [second.id, remote.id]))
-        #expect(manager.managingDeviceIDs == [first.id, second.id, remote.id])
+        #expect(manager.operations.managingDeviceIDs == [first.id, second.id, remote.id])
         let restarting = simulator(deviceSet: "/second", state: .booting)
         let updatedRemote = inspectedRemote(features: [])
         await source.setDevices([first, restarting, third, updatedRemote])
@@ -1012,17 +1019,17 @@ extension ManagerModelTests {
         #expect(!manager.canManage(.restart, deviceIDs: [remote.id]))
 
         await source.completeInventoryRead()
-        try await wait { manager.managingDeviceIDs == [first.id] }
+        try await wait { manager.operations.managingDeviceIDs == [first.id] }
         #expect(manager.inventory.contains(updatedRemote))
         #expect(manager.canManage(.restart, deviceIDs: [second.id]))
 
         // Work queued for a device stops only that device, even when it only attaches a screen.
         manager.openScreen(for: third)
         #expect(await events.next() == .open(third.id))
-        #expect(manager.isBusy && manager.canManage(.restart, deviceIDs: [second.id]))
+        #expect(manager.operations.isBusy && manager.canManage(.restart, deviceIDs: [second.id]))
         #expect(!manager.canManage(.restart, deviceIDs: [third.id]) && !manager.canManage(.restart, deviceIDs: [second.id, third.id]))
         await source.completeOpen()
-        try await wait { !manager.isBusy }
+        try await wait { !manager.operations.isBusy }
         #expect(manager.canManage(.restart, deviceIDs: [third.id]))
 
         // Work that concerns every device stops all of them, whichever it is.
@@ -1034,13 +1041,20 @@ extension ManagerModelTests {
         #expect(!manager.canManage(.restart, deviceIDs: [second.id]) && !manager.canManage(.forceShutdown, deviceIDs: [third.id]))
         manager.manage(.restart, devices: [second])
         #expect(await source.managementRequests == 2)
+
+        // Cancelling a queued open must clear its row while the restore and the first restart continue.
+        manager.toggleScreen(for: third)
+        #expect(manager.operations.progressingDeviceIDs == [first.id, third.id])
+        manager.toggleScreen(for: third)
+        #expect(!manager.operations.isOpening(third.id) && manager.operations.progressingDeviceIDs == [first.id])
+        #expect(manager.operations.globalActivity != nil)
         transition.resume()
-        try await wait { !manager.isBusy }
+        try await wait { !manager.operations.isBusy }
         #expect(manager.canManage(.restart, deviceIDs: [second.id]))
 
         await source.completeManagement(.restart, for: first.id)
         try await manager.quitRenderer(keepingDevicesRunning: true)
-        #expect(manager.managingDeviceIDs.isEmpty)
+        #expect(manager.operations.managingDeviceIDs.isEmpty)
     }
 
     @Test func aHeldCloseOfOneDeviceHoldsOnlyThatDevicesWork() async throws {
@@ -1060,23 +1074,23 @@ extension ManagerModelTests {
         // The screen's cleanup holds A's close. Everything on another device starts and finishes behind it.
         let cleanup = AsyncStream<Void>.makeStream()
         manager.closeDevice(first.id, keepingDeviceRunning: true, after: Task { for await _ in cleanup.stream { break } })
-        #expect(manager.queuedDeviceIDs == [first.id] && !manager.holdsAllEdits)
+        #expect(manager.operations.queuedDeviceIDs == [first.id] && !manager.operations.holdsAllEdits)
         #expect(!manager.canManage(.restart, deviceIDs: [first.id]) && manager.canManage(.restart, deviceIDs: [second.id]))
         #expect(manager.canViewScreen(remote))
         manager.closeDevice(second.id, keepingDeviceRunning: true, after: Task {})
         #expect(await events.next() == .close(second.id))
-        try await wait { manager.queuedDeviceIDs == [first.id] }
+        try await wait { manager.operations.queuedDeviceIDs == [first.id] }
         manager.openScreen(for: second)
         #expect(await events.next() == .open(second.id))
         await source.completeOpen(for: second.id)
-        try await wait { manager.queuedDeviceIDs == [first.id] }
+        try await wait { manager.operations.queuedDeviceIDs == [first.id] }
         manager.openScreen(for: remote)
         #expect(await remoteOpened.next() == remote.id)
-        try await wait { manager.queuedDeviceIDs == [first.id] }
+        try await wait { manager.operations.queuedDeviceIDs == [first.id] }
         manager.manage(.restart, devices: [second])
         #expect(await events.next() == .manage(.restart, [second.id]))
         await source.completeManagement(.restart, for: second.id)
-        try await wait { manager.managingDeviceIDs.isEmpty }
+        try await wait { manager.operations.managingDeviceIDs.isEmpty }
 
         // A's later open follows its close, and work that concerns every device follows both and holds what comes after.
         let access = AsyncStream<CheckedContinuation<Void, Never>>.makeStream()
@@ -1084,18 +1098,18 @@ extension ManagerModelTests {
         manager.requestHostPreferenceAccess = { await withCheckedContinuation { access.continuation.yield($0) } }
         manager.openScreen(for: first)
         manager.restoreDefaults()
-        #expect(manager.holdsAllEdits && !manager.canManage(.restart, deviceIDs: [second.id]) && !manager.canViewScreen(remote))
+        #expect(manager.operations.holdsAllEdits && !manager.canManage(.restart, deviceIDs: [second.id]) && !manager.canViewScreen(remote))
         manager.openScreen(for: second)
         cleanup.continuation.yield(())
         #expect(await events.next() == .close(first.id))
         #expect(await events.next() == .open(first.id))
         await source.completeOpen(for: first.id)
         let transition = try #require(await accesses.next())
-        #expect(manager.queuedDeviceIDs == [second.id])
+        #expect(manager.operations.queuedDeviceIDs == [second.id])
         transition.resume()
         #expect(await events.next() == .open(second.id))
         await source.completeOpen(for: second.id)
-        try await wait { !manager.isBusy }
+        try await wait { !manager.operations.isBusy }
         try await manager.quitRenderer(keepingDevicesRunning: true)
     }
 
@@ -1158,10 +1172,10 @@ extension ManagerModelTests {
         manager.cancelOpening(running.id)
         #expect(source.cancelledOpenIDs == [running.id])
         await source.completeOpen(for: stopped.id)
-        try await wait { !manager.openingDeviceIDs.contains(stopped.id) }
-        #expect(manager.openingDeviceIDs == [running.id])
+        try await wait { !manager.operations.isOpening(stopped.id) }
+        #expect(manager.operations.isOpening(running.id))
         await source.completeOpen(for: running.id)
-        try await wait { !manager.isBusy }
+        try await wait { !manager.operations.isBusy }
         try await wait { selectedProgressIsHidden() == true }
         try await manager.quitRenderer(keepingDevicesRunning: true)
     }
@@ -1185,8 +1199,8 @@ extension ManagerModelTests {
         #expect(await source.lastOpenBootIfNeeded == false)
         manager.openDevice(queued.id)
         #expect(await events.next() == .open(queued.id))
-        #expect(manager.openingDeviceIDs == [device.id, queued.id])
-        #expect(manager.isBusy && manager.canEditSettings(for: device.id))
+        #expect(manager.operations.isOpening(device.id) && manager.operations.isOpening(queued.id))
+        #expect(manager.operations.isBusy && manager.canEditSettings(for: device.id))
         manager.setDeviceSetting(.appearance(.dark), for: device.id)
         manager.setDeviceSetting(.contentSize(.large), for: device.id)
         #expect(values.appearance == .dark)
@@ -1216,7 +1230,7 @@ extension ManagerModelTests {
         await source.completeWrite()
         #expect(await events.next() == .quit)
         try await quitting.value
-        #expect(manager.openingDeviceIDs.isEmpty)
+        #expect(!manager.operations.isOpening(device.id) && !manager.operations.isOpening(queued.id))
         #expect(values.appearance == .dark)
         #expect(values.contentSize == .large)
         #expect(await source.readCount == 2)
@@ -1288,13 +1302,13 @@ extension ManagerModelTests {
         #expect(await events.next() == .open(next.id))
         await source.setDevices([device, next, try remote("Updated")])
         await manager.refresh()
-        #expect(manager.isBusy && manager.inventory.last?.name == "Original")
+        #expect(manager.operations.isBusy && manager.inventory.last?.name == "Original")
         if cancelled {
             manager.cancelOpening(device.id)
             await source.completeOpen()
         } else { await source.failOpen() }
         try await wait { manager.inventory.last?.name == "Updated" }
-        #expect(manager.openingDeviceIDs == [next.id])
+        #expect(!manager.operations.isOpening(device.id) && manager.operations.isOpening(next.id))
         await source.completeOpen()
         try await manager.quitRenderer(keepingDevicesRunning: true)
     }
@@ -1312,10 +1326,10 @@ extension ManagerModelTests {
         await source.holdInventoryReads()
         await source.completeOpen()
         #expect(await events.next() == .inventory)
-        #expect(manager.openingDeviceIDs == [queued.id])
+        #expect(!manager.operations.isOpening(device.id) && manager.operations.isOpening(queued.id))
         manager.openDevice(device.id)
         manager.cancelOpening(device.id)
-        #expect(manager.openingDeviceIDs == [queued.id])
+        #expect(!manager.operations.isOpening(device.id) && manager.operations.isOpening(queued.id))
         let quitting = Task.immediate { try await manager.quitRenderer(keepingDevicesRunning: true) }
         #expect(source.cancelledOpenIDs == [device.id, queued.id])
         await source.completeOpen(for: queued.id)

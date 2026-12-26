@@ -247,7 +247,7 @@ package final class DeviceSidebarViewController: NSViewController, NSOutlineView
     private func observeProgress() {
         progressObservation = withPortableContinuousObservation { [weak self, manager] _ in
             guard let self else { return }
-            let progressIDs = manager.progressingDeviceIDs
+            let progressIDs = manager.operations.progressingDeviceIDs
             for id in displayedProgressIDs.symmetricDifference(progressIDs) {
                 rowsByID[id]?.showsProgress = progressIDs.contains(id)
             }
@@ -420,7 +420,7 @@ package final class DeviceSidebarViewController: NSViewController, NSOutlineView
         let hasInventory = !manager.registry.devices.isEmpty
         issueAccessory.update(
             issue: hasInventory ? manager.backgroundIssue : nil,
-            activity: hasInventory ? manager.globalActivity : nil)
+            activity: hasInventory ? manager.operations.globalActivity : nil)
     }
 
     @objc private func retryInventory(_ sender: Any?) { model.retryInventory() }

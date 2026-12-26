@@ -87,7 +87,7 @@ final class DeviceActions: NSObject {
             menu.addItem(item)
         } else if includesViewScreen, devices.count == 1, model.canViewScreen(devices[0]) {
             let title =
-                model.openingDeviceIDs.contains(devices[0].id) ? Command.cancelOpening.rawValue : Command.view.rawValue
+                model.operations.isOpening(devices[0].id) ? Command.cancelOpening.rawValue : Command.view.rawValue
             let item = NSMenuItem(title: title, action: #selector(openDeviceFromMenu(_:)), keyEquivalent: "")
             item.target = self
             item.representedObject = NavigationRequest(identifier: devices[0].id, window: window)

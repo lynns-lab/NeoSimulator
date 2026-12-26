@@ -64,7 +64,7 @@ package final class DeviceScreen {
 
     private func updateCanvasControls() {
         let posture = model.devicePostures[id]
-        let enabled = canControlDevice && !model.managingDeviceIDs.contains(id)
+        let enabled = canControlDevice && !model.operations.isManaging(id)
         let inventory = model.inventory(for: id)
         canvasControls.setScreenshotDevice(screenshotTarget(for: inventory)) { [weak screens] error in
             screens?.onError?(error)
@@ -219,7 +219,7 @@ package final class DeviceScreen {
             return
         }
         if action.hasPrefix("posture."), let posture = DevicePosture(rawValue: String(action.dropFirst("posture.".count))),
-           let source = model.devicePostures[id], canControlDevice, !model.managingDeviceIDs.contains(id) {
+           let source = model.devicePostures[id], canControlDevice, !model.operations.isManaging(id) {
             // The selection reports its failure after this screen may have closed.
             Task { [weak screens] in
                 do { try await source.select(posture) }

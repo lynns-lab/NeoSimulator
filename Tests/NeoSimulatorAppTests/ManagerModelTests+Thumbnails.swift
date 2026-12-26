@@ -347,14 +347,14 @@ extension ManagerModelTests {
             .first { $0.title == "View Screen" })
         viewScreen.performClick(nil)
         #expect(requested == [.coreDevice("A")])
-        try await wait(timeout: .seconds(5)) { !model.isBusy }
+        try await wait(timeout: .seconds(5)) { !model.operations.isBusy }
         let outline = try #require(inspectorViews(content).compactMap { $0 as? NSOutlineView }.first)
         #expect(NSApp.sendAction(try #require(outline.doubleAction), to: outline.target, from: outline))
         #expect(requested == [.coreDevice("A"), .coreDevice("A")])
         #expect(controller.presentationIntent.placement == .compact)
         let compactWindow = try #require(screens.compactWindow(for: .coreDevice("A")))
         #expect(compactWindow.isVisible)
-        try await wait(timeout: .seconds(5)) { !model.isBusy }
+        try await wait(timeout: .seconds(5)) { !model.operations.isBusy }
         compactWindow.close()
     }
 

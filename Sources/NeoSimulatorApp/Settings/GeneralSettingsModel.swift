@@ -33,10 +33,10 @@ final class GeneralSettingsModel {
               !frameworks.installations.contains(where: { $0.url == selected }) else { return nil }
         return selected
     }
-    var canSelectHost: Bool { !manager.isBusy && manager.status != nil }
-    var canSelectFrameworks: Bool { !manager.isBusy && !frameworks.isLoading }
-    var canRestore: Bool { !manager.isBusy && manager.status?.restorationAvailable == true }
-    var canRestart: Bool { !manager.isBusy }
+    var canSelectHost: Bool { !manager.operations.isBusy && manager.status != nil }
+    var canSelectFrameworks: Bool { !manager.operations.isBusy && !frameworks.isLoading }
+    var canRestore: Bool { !manager.operations.isBusy && manager.status?.restorationAvailable == true }
+    var canRestart: Bool { !manager.operations.isBusy }
     var offersNeoHost: Bool { manager.status?.preferredHost == .neo && manager.status?.host != .neo }
     var frameworkMessage: String {
         if let issue = frameworks.issue { return issue }

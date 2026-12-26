@@ -192,7 +192,7 @@ package final class DeviceSidebarModel {
     var status: Status {
         let manager = listing.manager
         guard manager.registry.devices.isEmpty else { return .noMatches(listing.query) }
-        if manager.isRefreshingInventory || manager.isBusy { return .loading }
+        if manager.isRefreshingInventory || manager.operations.isBusy { return .loading }
         if let issue = manager.backgroundIssue { return .failure(issue) }
         return .empty
     }

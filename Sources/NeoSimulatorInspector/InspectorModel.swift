@@ -73,7 +73,7 @@ package final class InspectorModel {
 
     /// The one selected device, which every page describes.
     var device: DeviceModel? { manager.selection.device }
-    var isManaging: Bool { device.map { manager.managingDeviceIDs.contains($0.id) } ?? false }
+    var isManaging: Bool { device.map { manager.operations.isManaging($0.id) } ?? false }
     var backgroundIssue: String? { device.flatMap { manager.backgroundIssue(for: $0.id) } }
 
     func retryBackgroundOperations() {

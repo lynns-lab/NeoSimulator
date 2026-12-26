@@ -140,28 +140,7 @@ package final class SimulatorManagerModel {
             return device
         }
     }
-    package var managingDeviceIDs: Set<DeviceInventoryID> {
-        Set(managementRequests.values.flatMap(\.identifiers))
-    }
-    private struct ManagementRequest {
-        package let action: DeviceManagementAction?
-        package let identifiers: Set<DeviceInventoryID>
-        package var task: Task<Void, Never>?
-        var isHostPairing: Bool { action == .pair && identifiers.allSatisfy { !$0.isSimulator } }
-    }
-    private var managementRequests: [UUID: ManagementRequest] = [:]
-    package private(set) var isBusy = false
-    /// Whether queued work holds later edits of every device. A running device's screen that is attaching does not.
-    package private(set) var holdsAllEdits = false
-    /// The devices whose later edits queued work holds.
-    private var heldEditDeviceIDs: Set<DeviceInventoryID> = []
-    /// The devices that queued work concerns, including one whose screen is only attaching.
-    package private(set) var queuedDeviceIDs: Set<DeviceInventoryID> = []
-    package private(set) var activity = ""
-    package var globalActivity: String? { runningOperation?.activity }
-    package var progressingDeviceIDs: Set<DeviceInventoryID> {
-        managingDeviceIDs.union(openingDeviceIDs).union(queuedDeviceIDs)
-    }
+    package let operations = Operations()
     /// Failures that affect the device inventory or its shared connections.
     package private(set) var backgroundIssue: String?
 
@@ -228,66 +207,38 @@ package final class SimulatorManagerModel {
     @ObservationIgnored package var terminationGrace = DeviceOperationLimit.terminationGrace
     @ObservationIgnored package var uninterruptedCommands = UninterruptedCommands.shared
     @ObservationIgnored private var operationTask: Task<Void, Never>?
-    private struct PendingOperation {
-        package let id = UUID()
-        package let activity: String
-        /// The device whose changes this follows and holds; nil means every device's.
-        package let deviceID: DeviceInventoryID?
-        package let openDevice: SimulatorScreenOpenRequest?
-        /// Whether the open only attaches the screen, without booting, if the device is running when the queue admits it.
-        /// Other opens and settings that do not depend on the connection can run alongside it.
-        package var attachesRunningDevice = false
-        /// The accepted changes that this must follow.
-        package var followsWrites: [Task<Void, any Error>] = []
-        /// Receives whether the admitted open only attaches.
-        package let run: @MainActor (_ attaches: Bool) async throws -> Void
-    }
-    /// A change accepted for one device, which runs in that device's order.
-    private struct AcceptedWrite {
-        package let write: DeviceWrite
-        package let activity: String
-        package let deviceID: DeviceInventoryID
-    }
-    @ObservationIgnored private var acceptedWrites: [AcceptedWrite] = []
     /// Changes that a quit stopped before their turn.
     @ObservationIgnored private var abandonedWrites: Set<UUID> = []
     /// Accepted operations that have not ended, with what waits for them.
     @ObservationIgnored private var unfinishedOperations: [UUID: [CheckedContinuation<Void, Never>]] = [:]
-    package private(set) var openingDeviceIDs: Set<DeviceInventoryID> = []
-    private struct ActiveDeviceOperation {
-        package let id: UUID
-        /// The screen open that this operation is, which can be cancelled.
-        package let request: SimulatorScreenOpenRequest?
-        package var task: Task<Void, any Error>?
-        package let activity: String
-        package let attaches: Bool
-    }
-    @ObservationIgnored private var activeDeviceOperations: [DeviceInventoryID: ActiveDeviceOperation] = [:]
-    @ObservationIgnored private var pendingOperations: [PendingOperation] = []
-    private var runningOperation: PendingOperation?
     @ObservationIgnored private var operationsChanged: CheckedContinuation<Void, Never>?
 
     package func cancelOpening(_ identifier: DeviceInventoryID) {
-        pendingOperations.removeAll { operation in
-            guard operation.openDevice?.deviceID == identifier else { return false }
-            operation.openDevice?.cancel()
-            finishOperation(operation.id)
-            return true
-        }
-        if let active = activeDeviceOperations[identifier], let request = active.request, let task = active.task {
-            request.cancel()
-            task.cancel()
-        } else { openingDeviceIDs.remove(identifier) }
-        // A withdrawn open can uncover an operation that may run beside the attaching screen.
-        resumeOperations()
+        cancelOpenings { $0 == identifier }
     }
 
     package func cancelPendingOpens() {
-        for identifier in openingDeviceIDs { cancelOpening(identifier) }
+        cancelOpenings { _ in true }
     }
 
     package func cancelPendingSimulatorOpens() {
-        for identifier in openingDeviceIDs where identifier.isSimulator { cancelOpening(identifier) }
+        cancelOpenings { $0.isSimulator }
+    }
+
+    private func cancelOpenings(where matches: (DeviceInventoryID) -> Bool) {
+        let pendingCount = operations.pending.count
+        operations.pending.removeAll { operation in
+            guard let request = operation.openDevice, matches(request.deviceID) else { return false }
+            request.cancel()
+            finishOperation(operation.id)
+            return true
+        }
+        for (identifier, active) in operations.activeByDevice where matches(identifier) {
+            guard let request = active.request, let task = active.task else { continue }
+            request.cancel()
+            task.cancel()
+        }
+        if operations.pending.count != pendingCount { resumeOperations() }
     }
 
     package init(rendererApplicationURL: URL,
@@ -395,15 +346,15 @@ package final class SimulatorManagerModel {
     }
 
     package func openDevice(_ identifier: DeviceInventoryID, revealingInMainWindow: Bool = true) {
-        guard !stopping, !openingDeviceIDs.contains(identifier) else { return }
+        guard !stopping, !operations.isOpening(identifier) else { return }
         if revealingInMainWindow { onDeviceOpenRequested?(identifier) }
-        openingDeviceIDs.insert(identifier)
         let request = controller.makeScreenOpenRequest(for: identifier)
-        enqueue(PendingOperation(activity: "Opening simulator…", deviceID: identifier, openDevice: request,
-                                 attachesRunningDevice: true) { attaches in
-                do { try await self.controller.openDevice(request, xcodeURL: nil, bootIfNeeded: !attaches) } catch {
-                    self.onScreenOpenFailure?(identifier, error); throw error
-                }
+        enqueue(.init(activity: "Opening simulator…", deviceID: identifier, openDevice: request,
+                      attachesRunningDevice: true) { attaches in
+            do { try await self.controller.openDevice(request, xcodeURL: nil, bootIfNeeded: !attaches) } catch {
+                self.onScreenOpenFailure?(identifier, error)
+                throw error
+            }
             try Task.checkCancellation()
             await self.deviceScreenDidConnect(identifier)
         })
@@ -413,7 +364,6 @@ package final class SimulatorManagerModel {
                        present: @escaping @MainActor () async throws -> Void) {
         guard !stopping else { return }
         if restoration.presentation == .main { onDeviceOpenRequested?(restoration.deviceID) }
-        openingDeviceIDs.insert(restoration.deviceID)
         let request = controller.makeScreenOpenRequest(for: restoration.deviceID)
         perform("Restoring simulator…", device: restoration.deviceID, openDevice: request) {
             await self.refreshCatalog()
@@ -440,13 +390,13 @@ package final class SimulatorManagerModel {
     }
 
     package func openScreen(for device: InventoryDevice, revealingInMainWindow: Bool = true) {
-        guard !stopping, !managingDeviceIDs.contains(device.id) else { return }
+        guard !stopping, !operations.isManaging(device.id) else { return }
         switch device {
         case .simulator(let simulator): openDevice(simulator.inventoryID, revealingInMainWindow: revealingInMainWindow)
         case .remote:
             if revealingInMainWindow { onDeviceOpenRequested?(device.id) }
             perform("Opening device screen…", device: device.id) {
-                guard !self.managingDeviceIDs.contains(device.id),
+                guard !self.operations.isManaging(device.id),
                       case .remote(let current)? = self.inventory(for: device.id) else { return }
                 try await self.onOpenRemoteDevice?(current)
             }
@@ -455,8 +405,8 @@ package final class SimulatorManagerModel {
 
     package func canStopScreenSharing(_ device: InventoryDevice) -> Bool {
         guard case .remote = device else { return false }
-        return openDeviceScreens.contains(device.id) && !holdsAllEdits
-            && !queuedDeviceIDs.contains(device.id) && !managingDeviceIDs.contains(device.id)
+        return openDeviceScreens.contains(device.id) && !operations.holdsAllEdits
+            && !operations.isQueued(device.id) && !operations.isManaging(device.id)
     }
 
     package func stopScreenSharing(for device: InventoryDevice) {
@@ -485,7 +435,7 @@ package final class SimulatorManagerModel {
     }
 
     private func observeDevicePosture(for identifier: DeviceInventoryID) {
-        guard !stopping, !isBusy, !managingDeviceIDs.contains(identifier),
+        guard !stopping, !operations.isBusy, !operations.isManaging(identifier),
               postureStops[identifier] == nil, devicePostures[identifier] == nil,
               let device = inventory(for: identifier),
               DevicePostureModel.canInspect(capabilities: device.capabilities) else { return }
@@ -593,7 +543,7 @@ package final class SimulatorManagerModel {
     /// Opens the device's screen, or stops opening it.
     package func toggleScreen(for device: InventoryDevice, revealingInMainWindow: Bool = true) {
         guard canViewScreen(device) else { return }
-        if openingDeviceIDs.contains(device.id) { cancelOpening(device.id) }
+        if operations.isOpening(device.id) { cancelOpening(device.id) }
         else {
             openScreen(for: device, revealingInMainWindow: revealingInMainWindow)
         }
@@ -601,13 +551,13 @@ package final class SimulatorManagerModel {
 
     /// Whether the device's screen can open now, or is opening and can be cancelled.
     package func canViewScreen(_ device: InventoryDevice) -> Bool {
-        if openingDeviceIDs.contains(device.id) { return true }
-        guard !managingDeviceIDs.contains(device.id) else { return false }
+        if operations.isOpening(device.id) { return true }
+        guard !operations.isManaging(device.id) else { return false }
         switch device {
         case .simulator(let simulator):
             return simulator.isAvailable && [.booted, .shutDown].contains(simulator.state)
         case .remote(let remote):
-            return !holdsAllEdits && !queuedDeviceIDs.contains(device.id) && remote.isAvailable
+            return !operations.holdsAllEdits && !operations.isQueued(device.id) && remote.isAvailable
                 && !remote.needsHostPairing
                 && (remote.kind == .virtualMachine || remote.kind == .physical
                     || remote.capabilities.contains("com.apple.coredevice.feature.viewdevicescreen"))
@@ -625,24 +575,28 @@ package final class SimulatorManagerModel {
         return canManage(.pair, deviceIDs: [device.id])
     }
 
+    private func performManagement(_ action: DeviceManagementAction?, on identifiers: Set<DeviceInventoryID>,
+                                   operation: @escaping @MainActor () async -> Void) {
+        let request = UUID()
+        let task = Task {
+            await operation()
+            self.operations.managementRequests.removeValue(forKey: request)
+            self.reconcileDevicePostures()
+            self.applyPendingServiceProfiles()
+        }
+        operations.managementRequests[request] = .init(action: action, identifiers: identifiers, task: task)
+    }
+
     /// Owns the pairing operation through cancellation and refreshes the same record even if pairing fails.
     package func pairWithHost(
         _ device: InventoryDevice,
         operation: @escaping @MainActor () async throws -> Void
     ) {
         guard canPairWithHost(device) else { return }
-        let request = UUID()
-        managementRequests[request] = ManagementRequest(action: .pair, identifiers: [device.id])
-        let task = Task {
-            defer {
-                self.managementRequests.removeValue(forKey: request)
-                self.reconcileDevicePostures()
-                self.applyPendingServiceProfiles()
-            }
+        performManagement(.pair, on: [device.id]) {
             do { try await operation() } catch is CancellationError {} catch { self.onError?(error) }
             await self.refreshRemoteInventory()
         }
-        managementRequests[request]?.task = task
     }
 
     /// Whether `action` applies to this selection, whatever is running now.
@@ -663,26 +617,14 @@ package final class SimulatorManagerModel {
         guard !stopping, !deviceIDs.isEmpty else { return false }
         // A background service change spans many launchctl calls; only Force Shut Down may interrupt it.
         guard action == .forceShutdown || !deviceIDs.contains(where: { registry.device(for: $0)?.backgroundServices.isChanging == true }) else { return false }
-        let overlapping = managementRequests.values.filter { !$0.identifiers.isDisjoint(with: deviceIDs) }
-        // Work on another device does not stop this one, unlike work that concerns every device.
-        if overlapping.isEmpty { return !holdsAllEdits && queuedDeviceIDs.isDisjoint(with: deviceIDs) }
-        guard action == .forceShutdown, overlapping.count == 1, let shutdown = overlapping.first,
-              shutdown.action == DeviceManagementAction.shutdown, deviceIDs.isSubset(of: shutdown.identifiers) else { return false }
-        return shutdown.identifiers.allSatisfy(\.isSimulator)
+        return operations.allowsManagement(action, deviceIDs: deviceIDs)
     }
 
     package func manage(_ action: DeviceManagementAction, devices: [InventoryDevice]) {
         var identifiers = Set<DeviceInventoryID>()
         let targets = devices.filter { identifiers.insert($0.id).inserted }
         guard canManage(action, deviceIDs: identifiers) else { return }
-        let request = UUID()
-        managementRequests[request] = ManagementRequest(action: action, identifiers: identifiers)
-        let task = Task {
-            defer {
-                self.managementRequests.removeValue(forKey: request)
-                self.reconcileDevicePostures()
-                self.applyPendingServiceProfiles()
-            }
+        performManagement(action, on: identifiers) {
             do {
                 let preparesOwnedShutdown = action == .shutdown && targets.allSatisfy {
                     if case .simulator = $0 { true } else { false }
@@ -735,8 +677,6 @@ package final class SimulatorManagerModel {
                 }
             } catch { self.onError?(error) }
         }
-        managementRequests[request]?.task = task
-
     }
 
     private func managementDisconnectsScreen(_ action: DeviceManagementAction, for device: InventoryDevice) -> Bool {
@@ -751,15 +691,8 @@ package final class SimulatorManagerModel {
     /// Quit reports a change that has not started as not run.
     package func performInspectorChange(on device: DeviceModel, affecting groups: DeviceStateGroups,
                                 operation: @escaping @Sendable (DeviceInspector) async throws -> Void) {
-        guard !stopping, !managingDeviceIDs.contains(device.id) else { return }
-        let request = UUID()
-        managementRequests[request] = ManagementRequest(action: nil, identifiers: [device.id])
-        let task = Task {
-            defer {
-                self.managementRequests.removeValue(forKey: request)
-                self.reconcileDevicePostures()
-                self.applyPendingServiceProfiles()
-            }
+        guard !stopping, !operations.isManaging(device.id) else { return }
+        performManagement(nil, on: [device.id]) {
             do {
                 try await device.inspection.change(affecting: groups, prepare: {
                     if self.stopping { throw QuitOutcome.notRun("The change to \(device.name)") }
@@ -770,13 +703,11 @@ package final class SimulatorManagerModel {
                 else { await self.refreshRemoteInventory() }
             }
         }
-        managementRequests[request]?.task = task
-
     }
 
     /// Whether the Apps inspector's installer can accept applications for the device now.
     package func canInstallApplications(on identifier: DeviceInventoryID) -> Bool {
-        guard !stopping, !managingDeviceIDs.contains(identifier) else { return false }
+        guard !stopping, !operations.isManaging(identifier) else { return false }
         return inventory(for: identifier)?.canInstallApplications == true
     }
 
@@ -798,7 +729,7 @@ package final class SimulatorManagerModel {
 
     package func refresh() async {
         guard !stopping else { return }
-        if isBusy {
+        if operations.isBusy {
             pendingInventorySources = [.simulators, .coreDevice]
             return
         }
@@ -809,7 +740,7 @@ package final class SimulatorManagerModel {
 
     private func refreshSimulators() async {
         guard !stopping else { return }
-        if isBusy || isRefreshingInventory {
+        if operations.isBusy || isRefreshingInventory {
             pendingInventorySources.insert(.simulators)
             return
         }
@@ -968,7 +899,7 @@ package final class SimulatorManagerModel {
         connectionRetry?.cancel()
         connectionRetry = nil
         synchronizationRequested = true
-        guard !synchronizing, !isRefreshingInventory, !isBusy else { return }
+        guard !synchronizing, !isRefreshingInventory, !operations.isBusy else { return }
         synchronizing = true
         defer { synchronizing = false }
         repeat {
@@ -984,7 +915,7 @@ package final class SimulatorManagerModel {
                 reportBackgroundError(error)
                 retryConnectionSynchronization(after: error)
             }
-        } while synchronizationRequested && !stopping && !isBusy && !isRefreshingInventory
+        } while synchronizationRequested && !stopping && !operations.isBusy && !isRefreshingInventory
     }
 
     private func retryConnectionSynchronization(after error: any Error) {
@@ -1002,7 +933,7 @@ package final class SimulatorManagerModel {
     }
 
     private func resumeConnectionSynchronization() {
-        guard synchronizationRequested, !synchronizing, !stopping, !isBusy, !isRefreshingInventory else { return }
+        guard synchronizationRequested, !synchronizing, !stopping, !operations.isBusy, !isRefreshingInventory else { return }
         Task { await self.synchronizeConnections() }
     }
 
@@ -1026,7 +957,7 @@ package final class SimulatorManagerModel {
     }
 
     package func setDeviceSetting(_ setting: DeviceSettingChange, for identifier: DeviceInventoryID) {
-        guard !stopping, !managingDeviceIDs.contains(identifier),
+        guard !stopping, !operations.isManaging(identifier),
               let device = registry.listedDevice(for: identifier) else { return }
         do {
             let write = try device.settings.accept(setting, after: hold(of: identifier, waitsForAttach: setting.waitsForScreenAttach))
@@ -1035,7 +966,7 @@ package final class SimulatorManagerModel {
     }
 
     package func setBackgroundServices(_ targets: [SimulatorBackgroundServiceTarget], enabled: Bool, for identifier: DeviceInventoryID) {
-        guard !stopping, !managingDeviceIDs.contains(identifier),
+        guard !stopping, !operations.isManaging(identifier),
               let model = registry.listedDevice(for: identifier) else { return }
         do {
             try serviceProfiles.record(targets, enabled: enabled, for: identifier,
@@ -1046,11 +977,12 @@ package final class SimulatorManagerModel {
     }
 
     package func canEditSettings(for identifier: DeviceInventoryID) -> Bool {
-        !stopping && !holdsAllEdits && !heldEditDeviceIDs.contains(identifier) && !managingDeviceIDs.contains(identifier)
+        !stopping && !operations.isManaging(identifier)
+            && operations.predecessors(of: identifier, waitsForAttach: false, in: registry).isEmpty
     }
 
     package func selectServiceProfile(_ selection: ServiceProfileSelection, for identifier: DeviceInventoryID) {
-        guard !stopping, !managingDeviceIDs.contains(identifier),
+        guard !stopping, !operations.isManaging(identifier),
               let device = inventory(for: identifier), case .simulator = device else { return }
         do {
             try serviceProfiles.assign(selection, to: identifier)
@@ -1059,7 +991,7 @@ package final class SimulatorManagerModel {
     }
 
     package func revertServiceProfile(for identifier: DeviceInventoryID) {
-        guard !stopping, !managingDeviceIDs.contains(identifier),
+        guard !stopping, !operations.isManaging(identifier),
               let device = inventory(for: identifier) else { return }
         do {
             try serviceProfiles.assign(serviceProfiles.selection(for: identifier), to: identifier)
@@ -1111,7 +1043,7 @@ package final class SimulatorManagerModel {
         guard !stopping else { return }
         pendingServiceProfiles = pendingServiceProfiles.filter { registry.listedDevice(for: $0.key) != nil }
         let pending = bootTracker.unappliedBoots.union(pendingServiceProfiles.keys)
-        for device in inventory(matching: pending) where device.canInspectBackgroundServices && !managingDeviceIDs.contains(device.id) {
+        for device in inventory(matching: pending) where device.canInspectBackgroundServices && !operations.isManaging(device.id) {
             let booted = bootTracker.unappliedBoots.remove(device.id) != nil
             let edited = pendingServiceProfiles.removeValue(forKey: device.id) != nil
             if booted || edited { enqueueServiceConfiguration(for: device, automatically: true) }
@@ -1121,17 +1053,10 @@ package final class SimulatorManagerModel {
     /// Waits for earlier global work and conflicting work on this device.
     /// An attaching screen blocks only operations that restore or disturb its state.
     private func hold(of identifier: DeviceInventoryID, waitsForAttach: Bool) -> Task<Void, Never>? {
-        func holds(_ deviceID: DeviceInventoryID?, attaches: Bool) -> Bool {
-            deviceID == nil || (deviceID == identifier && (waitsForAttach || !attaches))
-        }
-        var operations = Set(activeDeviceOperations.filter { holds($0.key, attaches: $0.value.attaches) }.values.map(\.id))
-        if let runningOperation { operations.insert(runningOperation.id) }
-        for operation in pendingOperations where holds(operation.deviceID, attaches: attachesOnAdmission(operation)) {
-            operations.insert(operation.id)
-        }
-        guard !operations.isEmpty else { return nil }
+        let dependencies = operations.predecessors(of: identifier, waitsForAttach: waitsForAttach, in: registry)
+        guard !dependencies.isEmpty else { return nil }
         return Task {
-            for operation in operations where self.unfinishedOperations[operation] != nil {
+            for operation in dependencies where self.unfinishedOperations[operation] != nil {
                 await withCheckedContinuation { self.unfinishedOperations[operation]?.append($0) }
             }
         }
@@ -1146,12 +1071,12 @@ package final class SimulatorManagerModel {
         _ write: DeviceWrite, activity: String, on identifier: DeviceInventoryID,
         completed: ((Result<Void, any Error>) -> Void)? = nil
     ) {
-        acceptedWrites.append(AcceptedWrite(write: write, activity: activity, deviceID: identifier))
-        publishQueueState()
+        operations.writes.append(.init(write: write, activity: activity, deviceID: identifier))
+        resumeConnectionSynchronization()
         Task {
             var result = await write.task.result
-            self.acceptedWrites.removeAll { $0.write.id == write.id }
-            self.publishQueueState()
+            self.operations.writes.removeAll { $0.write.id == write.id }
+            self.resumeConnectionSynchronization()
             if self.abandonedWrites.remove(write.id) != nil { result = .failure(QuitOutcome.notRun(activity)) }
             if let completed {
                 completed(result)
@@ -1164,13 +1089,13 @@ package final class SimulatorManagerModel {
     package func prepareForQuit() async throws {
         stopping = true
         // Host pairing can wait for trust or a PIN; withdraw that interaction before draining accepted work.
-        for request in managementRequests.values where request.isHostPairing {
-            request.task?.cancel()
+        for request in operations.managementRequests.values where request.isHostPairing {
+            request.task.cancel()
         }
         if connectionRetry != nil { synchronizationRequested = true }
         connectionRetry?.cancel()
         connectionRetry = nil
-        let openings = activeDeviceOperations.values.filter { $0.request != nil }.compactMap(\.task)
+        let openings = operations.activeByDevice.values.filter { $0.request != nil }.compactMap(\.task)
         cancelPendingOpens()
         registry.stopReading()
         // Accepted changes finish below, but inventory and other state reads can be cancelled.
@@ -1195,10 +1120,10 @@ package final class SimulatorManagerModel {
         let postures = Task { await self.stopDevicePostures() }
         var finished = await postures.ends(before: deadline)
         if let operationTask, await !operationTask.ends(before: deadline) { finished = false }
-        for accepted in acceptedWrites where await !accepted.write.task.ends(before: deadline) { finished = false }
+        for accepted in operations.writes where await !accepted.write.task.ends(before: deadline) { finished = false }
         // Cancelled trust/PIN interactions retain device ownership until CoreDevice replies, but cannot delay exit.
-        for request in managementRequests.values where !request.isHostPairing {
-            if let task = request.task, await !task.ends(before: deadline) { finished = false }
+        for request in operations.managementRequests.values where !request.isHostPairing {
+            if await !request.task.ends(before: deadline) { finished = false }
         }
         var heldOpenings: Set<Task<Void, any Error>> = []
         for opening in openings where await !opening.ends(before: deadline) {
@@ -1207,13 +1132,12 @@ package final class SimulatorManagerModel {
         }
         uninterruptedCommands.stopForTermination()
         if !finished {
-            let unstarted = pendingOperations
-            pendingOperations.removeAll()
+            let unstarted = operations.pending
+            operations.pending.removeAll()
             for operation in unstarted { finishOperation(operation.id) }
-            publishQueueState()
             resumeOperations()
             for operation in unstarted { onError?(QuitOutcome.notRun(operation.activity)) }
-            for accepted in acceptedWrites where registry.device(for: accepted.deviceID)?.isUnstarted(accepted.write) == true {
+            for accepted in operations.writes where registry.device(for: accepted.deviceID)?.isUnstarted(accepted.write) == true {
                 abandonedWrites.insert(accepted.write.id)
                 accepted.write.task.cancel()
             }
@@ -1235,13 +1159,13 @@ package final class SimulatorManagerModel {
     /// Returns the openings that are still held at `deadline`.
     private func waitForStoppedWork(openings: Set<Task<Void, any Error>>, before deadline: ContinuousClock.Instant) async
         -> Set<Task<Void, any Error>> {
-        let activity = runningOperation?.activity ?? activeDeviceOperations.values.first { $0.request == nil }?.activity
+        let activity = operations.globalOperation?.activity ?? operations.activeByDevice.values.first { $0.request == nil }?.activity
         if let operationTask, await !operationTask.ends(before: deadline) { onError?(QuitOutcome.unknown(activity ?? "A change")) }
-        for accepted in acceptedWrites where !abandonedWrites.contains(accepted.write.id) {
+        for accepted in operations.writes where !abandonedWrites.contains(accepted.write.id) {
             if await !accepted.write.task.ends(before: deadline) { onError?(QuitOutcome.unknown(accepted.activity)) }
         }
-        for request in managementRequests.values where !request.isHostPairing {
-            if let task = request.task, await !task.ends(before: deadline) {
+        for request in operations.managementRequests.values where !request.isHostPairing {
+            if await !request.task.ends(before: deadline) {
                 onError?(QuitOutcome.unknown(request.action.map { "\($0)" } ?? "An inspector change"))
             }
         }
@@ -1293,18 +1217,17 @@ package final class SimulatorManagerModel {
     /// `device` is the one device the operation concerns; without one, it follows and holds the changes of every device.
     private func perform(_ activity: String, device: DeviceInventoryID? = nil, openDevice: SimulatorScreenOpenRequest? = nil,
                          operation: @escaping @MainActor () async throws -> Void) {
-        enqueue(PendingOperation(activity: activity, deviceID: device, openDevice: openDevice) { _ in try await operation() })
+        enqueue(.init(activity: activity, deviceID: device, openDevice: openDevice) { _ in try await operation() })
     }
 
     /// Orders work per device while allowing different devices to proceed together.
     /// Global operations wait for all prior work and block all later work.
-    private func enqueue(_ operation: PendingOperation) {
+    private func enqueue(_ operation: Operations.PendingOperation) {
         guard !stopping else { return }
         var operation = operation
         operation.followsWrites = registry.writeTasks(for: operation.deviceID)
         unfinishedOperations[operation.id] = []
-        pendingOperations.append(operation)
-        publishQueueState()
+        operations.pending.append(operation)
         guard operationTask == nil else {
             resumeOperations()
             return
@@ -1312,33 +1235,30 @@ package final class SimulatorManagerModel {
         operationTask = Task {
             defer {
                 self.operationTask = nil
-                self.publishQueueState()
+                self.resumeConnectionSynchronization()
                 self.reconcileDevicePostures()
             }
-            while !self.pendingOperations.isEmpty || !self.activeDeviceOperations.isEmpty {
-                guard let index = self.nextAdmissibleOperation() else {
-                    self.publishQueueState()
+            while !self.operations.pending.isEmpty || !self.operations.activeByDevice.isEmpty {
+                guard let index = self.operations.nextAdmissibleIndex else {
                     await withCheckedContinuation { self.operationsChanged = $0 }
                     continue
                 }
-                let next = self.pendingOperations.remove(at: index)
+                let next = self.operations.pending.remove(at: index)
                 // Earlier operations, such as a close that shut the device down, have left the inventory that decides
                 // this open. The host rejects an attach to a device that stops later instead of booting it.
-                let attaches = self.attachesOnAdmission(next)
+                let attaches = next.attaches(in: self.registry)
                 if let device = next.deviceID {
                     let task = Task {
                         for write in next.followsWrites { _ = await write.result }
                         try await next.run(attaches)
                         try Task.checkCancellation()
                     }
-                    self.activeDeviceOperations[device] = ActiveDeviceOperation(id: next.id, request: next.openDevice, task: task,
-                                                                                activity: next.activity, attaches: attaches)
-                    self.publishQueueState()
+                    self.operations.activeByDevice[device] = .init(
+                        id: next.id, request: next.openDevice, task: task, activity: next.activity, attaches: attaches)
                     Task { await self.finishDeviceOperation(on: device, task) }
                 } else {
-                    self.runningOperation = next
-                    self.publishQueueState()
-                    defer { self.runningOperation = nil }
+                    self.operations.globalOperation = next
+                    defer { self.operations.globalOperation = nil }
                     var failure: (any Error)?
                     for write in next.followsWrites { _ = await write.result }
                     do { try await next.run(false) }
@@ -1352,10 +1272,10 @@ package final class SimulatorManagerModel {
     }
 
     private func finishDeviceOperation(on device: DeviceInventoryID, _ task: Task<Void, any Error>) async {
-        let opens = activeDeviceOperations[device]?.request != nil
+        let opens = operations.activeByDevice[device]?.request != nil
         defer {
-            if let operation = activeDeviceOperations.removeValue(forKey: device) { finishOperation(operation.id) }
-            publishQueueState()
+            if let operation = operations.activeByDevice.removeValue(forKey: device) { finishOperation(operation.id) }
+            resumeConnectionSynchronization()
             resumeOperations()
         }
         var failure: (any Error)?
@@ -1366,39 +1286,10 @@ package final class SimulatorManagerModel {
             if !opens || !(error is CancellationError) { failure = error }
         }
         // Presentation and owned cleanup have finished, so the refresh below is not part of the cancellable open.
-        activeDeviceOperations[device]?.task = nil
-        if opens { openingDeviceIDs.remove(device) }
+        operations.activeByDevice[device]?.task = nil
         if !stopping, refreshesCatalog || !pendingInventorySources.isEmpty { await refreshCatalog() }
         // A quit throws an opening's failure from its task.
         if let failure, !opens || !stopping { onError?(failure) }
-    }
-
-    private func publishQueueState() {
-        isBusy = !activeDeviceOperations.isEmpty || runningOperation != nil || !pendingOperations.isEmpty
-        resumeConnectionSynchronization()
-        holdsAllEdits = runningOperation != nil || pendingOperations.contains { $0.deviceID == nil }
-        heldEditDeviceIDs = Set(pendingOperations.filter { !attachesOnAdmission($0) }.compactMap(\.deviceID))
-            .union(activeDeviceOperations.filter { !$0.value.attaches }.keys)
-        queuedDeviceIDs = Set(activeDeviceOperations.keys).union(pendingOperations.compactMap(\.deviceID))
-        activity = runningOperation?.activity ?? activeDeviceOperations.values.first?.activity ?? pendingOperations.first?.activity
-            ?? acceptedWrites.first?.activity ?? ""
-    }
-
-    /// The earliest pending operation that nothing running or accepted before it holds.
-    private func nextAdmissibleOperation() -> Int? {
-        let held = Set(activeDeviceOperations.keys)
-        for (index, operation) in pendingOperations.enumerated() {
-            guard let device = operation.deviceID else { return held.isEmpty ? index : nil }
-            if !held.contains(device) { return index }
-        }
-        return nil
-    }
-
-    /// Whether admitting `operation` now would only attach the screen of its running device.
-    private func attachesOnAdmission(_ operation: PendingOperation) -> Bool {
-        guard operation.attachesRunningDevice, let request = operation.openDevice,
-              case .simulator(let device)? = inventory(for: request.deviceID) else { return false }
-        return device.isAvailable && device.state == .booted
     }
 
     private func resumeOperations() {
