@@ -1,10 +1,12 @@
 import ABIBridge
 import AppKit
 import CoreImage
+import CoreVideo
 import IOSurface
 import NeoSimulatorDeviceIO
 import NeoSimulatorKit
 import NeoSimulatorNative
+import VideoToolbox
 
 /// A screen buffer shared with Core Animation; retaining it does not freeze its pixels.
 package struct DeviceThumbnailFrame: Equatable {
@@ -28,44 +30,59 @@ package struct DeviceThumbnailFrame: Equatable {
 
     /// Freezes a small copy when a thumbnail stops receiving frames. Never copies a full-resolution screenshot.
     package func snapshot() async throws -> CGImage {
-        let surface = surface
-        let rotation = rotation
-        let chrome = chrome
+        let surface = surface, rotation = rotation, chrome = chrome
         return try await performBlockingIO {
-            var image = CIImage(ioSurface: surface)
+            let size = chrome?.size ?? CGSize(width: surface.width, height: surface.height)
+            let scale = 96 / max(size.width, size.height)
+            let factor = chrome == nil ? min(1, scale) : scale
+            let rect = CGRect(origin: .zero, size: size)
+            let bounds = CGRect(x: 0, y: 0, width: min(96, ceil(size.width * factor)),
+                                height: min(96, ceil(size.height * factor)))
+                .applying(CGAffineTransform(rotationAngle: rotation))
+            guard let context = CGContext(data: nil, width: Int(bounds.width.rounded()), height: Int(bounds.height.rounded()),
+                bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue) else {
+                throw SimulatorError.unavailable("Could not preserve the device thumbnail.")
+            }
+            context.translateBy(x: -bounds.minX, y: -bounds.minY)
+            context.rotate(by: rotation)
+            context.scaleBy(x: factor, y: factor)
             if let chrome {
-                let scale = 96 / max(chrome.size.width, chrome.size.height)
-                let width = Int(ceil(chrome.size.width * scale)), height = Int(ceil(chrome.size.height * scale))
-                guard let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
-                    bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!,
-                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
-                    throw SimulatorError.unavailable("Could not preserve the device thumbnail.")
-                }
-                let screenScale = min(96 / image.extent.width, 96 / image.extent.height)
-                let reduced = image.transformed(by: CGAffineTransform(scaleX: screenScale, y: screenScale))
-                guard let screen = ThumbnailImageContext.shared.createCGImage(reduced, from: reduced.extent) else {
-                    throw SimulatorError.unavailable("Could not preserve the device thumbnail.")
-                }
-                context.scaleBy(x: scale, y: scale)
-                context.draw(chrome.image, in: CGRect(origin: .zero, size: chrome.size))
+                context.draw(chrome.image, in: rect)
                 if let mask = chrome.mask { context.clip(to: chrome.displayRect, mask: mask) }
                 else { context.addPath(CGPath(roundedRect: chrome.displayRect, cornerWidth: chrome.cornerRadius,
                                               cornerHeight: chrome.cornerRadius, transform: nil)); context.clip() }
-                context.draw(screen, in: chrome.displayRect)
-                guard let result = context.makeImage() else {
-                    throw SimulatorError.unavailable("Could not preserve the device thumbnail.")
-                }
-                image = CIImage(cgImage: result)
             }
-            image = image.transformed(by: CGAffineTransform(rotationAngle: rotation))
-            let size = image.extent.size
-            let scale = min(1, 96 / max(size.width, size.height))
-            let scaled = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
-            guard let result = ThumbnailImageContext.shared.createCGImage(scaled, from: scaled.extent) else {
+            guard let screen = Self.screenImage(surface) else {
+                throw SimulatorError.unavailable("Could not preserve the device thumbnail.")
+            }
+            context.interpolationQuality = .medium
+            context.draw(screen, in: chrome?.displayRect ?? rect)
+            guard let result = context.makeImage() else {
                 throw SimulatorError.unavailable("Could not preserve the device thumbnail.")
             }
             return result
         }
+    }
+
+    private static func screenImage(_ surface: IOSurface) -> CGImage? {
+        // Other formats, including integer RGBA16, can require a full-size conversion when Quartz draws them.
+        let format = IOSurfaceGetPixelFormat(surface)
+        switch format {
+        case kCVPixelFormatType_32BGRA, kCVPixelFormatType_32ARGB, kCVPixelFormatType_64RGBAHalf:
+            let attributes = CVPixelBufferCreationAttributes(pixelFormatType: .init(rawValue: format),
+                size: .init(width: surface.width, height: surface.height))
+            if let buffer = try? CVMutablePixelBuffer(unsafeBacking: surface, matching: attributes) {
+                var image: CGImage?
+                let status = buffer.withUnsafeBuffer { VTCreateCGImageFromCVPixelBuffer($0, options: nil, imageOut: &image) }
+                if status == noErr, let image { return image }
+            }
+        default: break
+        }
+        let image = CIImage(ioSurface: surface)
+        let scale = min(1, 96 / max(image.extent.width, image.extent.height))
+        let reduced = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+        return ThumbnailImageContext.shared.createCGImage(reduced, from: reduced.extent)
     }
 }
 

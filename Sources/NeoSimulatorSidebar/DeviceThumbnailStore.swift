@@ -122,17 +122,22 @@ final class DeviceThumbnailStore {
     }
 
     private func releaseSource(_ entry: Entry, preservingFrame: Bool) {
-        let generation = entry.generation
         entry.source?.stop()
         entry.source = nil
-        entry.freezing?.cancel()
-        entry.freezing = nil
         let frame = entry.frame
         entry.frame = nil
-        guard preservingFrame, let frame else { return }
+        guard preservingFrame else {
+            entry.freezing?.cancel()
+            entry.freezing = nil
+            return
+        }
+        // A pending snapshot belongs to this boot, even if the row reappears before it finishes.
+        // A new frame or removal of the entry cancels it.
+        guard let frame else { return }
         entry.freezing = Task(priority: .utility) { [weak self, weak entry] in
+            guard !Task.isCancelled else { return }
             let image = try? await frame.snapshot()
-            guard !Task.isCancelled, let self, let entry, entry.generation == generation else { return }
+            guard !Task.isCancelled, let self, let entry else { return }
             entry.image = image
             entry.freezing = nil
             self.onChange?(InventoryDevice.simulator(entry.device).id)
