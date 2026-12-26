@@ -37,17 +37,18 @@ extension ManagerModelTests {
     @Test func thumbnailsReleaseLiveSurfacesAndKeepOnlyFrozenImagesOffscreen() async throws {
         let device = SimulatorHostDevice(identifier: "thumbnail", name: "Phone", descriptiveName: "Phone",
             runtimeIdentifier: "runtime", runtimeName: "iOS", productFamily: "iPhone", state: .booted)
-        let identifier = InventoryDevice.simulator(device).id
+        let identifier = device.inventoryID
+        let inventory = [identifier: InventoryDevice.simulator(device)]
         let source = ThumbnailTestSource()
         var receive: ((DeviceThumbnailFrame?) -> Void)?
         let store = DeviceThumbnailStore { _, frame, _ in receive = frame; return source }
-        store.update(visible: [device], booted: [device])
+        store.update(visible: [identifier], inventory: inventory)
         try await wait { receive != nil }
         let surface = try #require(IOSurface(properties: [.width: 128, .height: 256, .bytesPerElement: 4,
                                                           .pixelFormat: 0x42475241]))
         receive?(DeviceThumbnailFrame(surface: surface))
         #expect(store.frame(for: identifier)?.surface === surface)
-        store.update(visible: [], booted: [device])
+        store.update(visible: [], inventory: inventory)
         #expect(source.stops == 1)
         #expect(store.frame(for: identifier) == nil)
         try await wait { store.image(for: identifier) != nil }
@@ -57,14 +58,15 @@ extension ManagerModelTests {
         receive?(DeviceThumbnailFrame(surface: surface))
         #expect(store.frame(for: identifier) == nil)
         #expect(store.image(for: identifier) === image)
-        store.update(visible: [], booted: [])
+        store.update(visible: [], inventory: [:])
         #expect(store.image(for: identifier) == nil)
     }
 
     @Test func visibleThumbnailsRecoverFromConnectionAndStreamFailures() async throws {
         let device = SimulatorHostDevice(identifier: "thumbnail-retry", name: "Phone", descriptiveName: "Phone",
             runtimeIdentifier: "runtime", runtimeName: "iOS", productFamily: "iPhone", state: .booted)
-        let identifier = InventoryDevice.simulator(device).id
+        let identifier = device.inventoryID
+        let inventory = [identifier: InventoryDevice.simulator(device)]
         var attempts = 0
         var sources: [Int: ThumbnailTestSource] = [:]
         var receive: [Int: (DeviceThumbnailFrame?) -> Void] = [:]
@@ -78,7 +80,7 @@ extension ManagerModelTests {
             fail[attempts] = failure
             return source
         }, waitToRetry: { _ in await Task.yield() })
-        store.update(visible: [device], booted: [device])
+        store.update(visible: [identifier], inventory: inventory)
         try await wait { sources[2] != nil }
         fail[2]?(SimulatorError.unavailable("Screen connection ended"))
         try await wait { sources[3] != nil }
@@ -88,7 +90,7 @@ extension ManagerModelTests {
         receive[3]?(DeviceThumbnailFrame(surface: surface))
         receive[2]?(nil)
         #expect(store.frame(for: identifier)?.surface === surface)
-        store.update(visible: [], booted: [device])
+        store.update(visible: [], inventory: inventory)
         fail[3]?(SimulatorError.unavailable("Late callback"))
         await Task.yield()
         #expect(attempts == 3 && sources[3]?.stops == 1)
@@ -129,18 +131,23 @@ extension ManagerModelTests {
             sources[device.identifier] = source
             return source
         }
-        thumbnails.update(visible: devices, booted: devices)
+        let ids = devices.map(\.inventoryID)
+        var inventory = Dictionary(uniqueKeysWithValues: devices.map { ($0.inventoryID, InventoryDevice.simulator($0)) })
+        thumbnails.update(visible: ids, inventory: inventory)
         try await wait(timeout: .seconds(5)) { sources.count == 2 }
         let first = try #require(sources["A"])
         let second = try #require(sources["B"])
-        thumbnails.update(visible: devices.reversed(), booted: devices)
+        thumbnails.update(visible: ids.reversed(), inventory: inventory)
         await Task.yield()
         #expect(sources["A"] === first && sources["B"] === second)
         #expect(first.stops == 0 && second.stops == 0)
-        thumbnails.update(visible: [devices[0]], booted: devices)
+        thumbnails.update(visible: [ids[0]], inventory: inventory)
         #expect(first.stops == 0 && second.stops == 1)
-        thumbnails.update(visible: [], booted: devices)
+        inventory[ids[0]] = .simulator(devices[0].inventoryCopy(ownerXcodeURL: nil, state: .shutDown))
+        thumbnails.update(visible: [ids[0]], inventory: inventory)
+        await Task.yield()
         #expect(first.stops == 1 && second.stops == 1)
+        #expect(sources["A"] === first)
     }
 
     @Test func previewViewScreenOpensTheSelectedDevice() async throws {

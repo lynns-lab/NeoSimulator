@@ -273,8 +273,8 @@ extension ManagerModelTests {
         func artwork() -> [String: Bool] {
             content.layoutSubtreeIfNeeded()
             return rows().compactMapValues { row in
-                outline.view(atColumn: 0, row: row, makeIfNecessary: false)?.subviews
-                    .compactMap { $0 as? NSHostingView<SidebarDeviceRow> }.first?.rootView.row.isActive
+                let cell = outline.view(atColumn: 0, row: row, makeIfNecessary: false) as? SimulatorSidebarCellView
+                return cell?.content?.row.isActive
             }
         }
         func update(_ change: () -> Void, until expected: [String]) async throws {
@@ -305,7 +305,7 @@ extension ManagerModelTests {
         #expect(model.backgroundIssue?.contains("Active devices are unavailable") == true)
     }
 
-    @Test func aReusedSidebarCellShowsOnlyTheNewDeviceInTheSameHost() throws {
+    @Test func aReusedSidebarCellShowsOnlyTheNewDeviceInTheSameHost() async throws {
         _ = NSApplication.shared
         let first = simulator(name: "Phone", state: .booted)
         let second = InventoryDevice.remote(CoreDeviceInventoryRecord(identifier: "B", reality: "physical", reportedName: "Tablet"))
@@ -320,16 +320,28 @@ extension ManagerModelTests {
         cell.setThumbnail(DeviceThumbnailFrame(surface: surface), image: nil)
         #expect(host.rootView.showsThumbnail && host.rootView.row.showsProgress)
         #expect(host.rootView.subtitle == "Simulator")
+        cell.setThumbnail(nil, image: nil)
 
         let tablet = DeviceSidebarModel.Row(id: second.id)
+        tablet.showsProgress = true
         cell.configure(with: tablet, device: second, artwork: cache.artwork(modelIdentifier: nil, family: "iPad", xcodeURL: nil))
         cell.backgroundStyle = .emphasized
         cell.layoutSubtreeIfNeeded()
         #expect(cell.subviews.compactMap { $0 as? NSHostingView<SidebarDeviceRow> } == [host])
         #expect(host.rootView.row === tablet && host.rootView.name == second.name)
-        #expect(!host.rootView.showsThumbnail && !host.rootView.row.showsProgress)
+        #expect(!host.rootView.showsThumbnail && host.rootView.row.showsProgress)
         #expect(host.rootView.isEmphasized && host.rootView.subtitle.isEmpty)
+        tablet.showsProgress = false
+        try await wait {
+            cell.layoutSubtreeIfNeeded()
+            return host.superview == nil
+        }
+        #expect(cell.content?.row === tablet)
+        #expect(cell.content?.isEmphasized == true)
+        #expect(cell.content?.showsThumbnail == false)
+        #expect(cell.isAccessibilityElement())
         #expect(cell.accessibilityLabel()?.contains(second.name) == true)
+        #expect(cell.subviews.compactMap { $0 as? DeviceThumbnailView }.first?.hasContent == false)
     }
 
     @Test func sidebarOptionsRestoreAndUseNativeFallbacks() throws {
