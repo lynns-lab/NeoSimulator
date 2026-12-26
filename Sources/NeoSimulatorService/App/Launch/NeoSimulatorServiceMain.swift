@@ -12,29 +12,20 @@ import Synchronization
     /// LaunchServices can deliver requests while native bindings are being prepared.
     @MainActor
     private final class StartupDelegate: NSObject, NSApplicationDelegate {
-        private enum Event {
-            case open([URL])
-            case reopen
-        }
-        private var events: [Event] = []
+        private var requests: RendererRequest.Batch = []
 
         func application(_ application: NSApplication, open urls: [URL]) {
-            events.append(.open(urls))
+            requests += RendererRequest.requests(for: urls)
         }
 
         func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-            events.append(.reopen)
+            requests.append(.success(.activate))
             return true
         }
 
-        func replay(to controller: HostApplication, application: NSApplication) {
-            for event in events {
-                switch event {
-                case .open(let urls): controller.application(application, open: urls)
-                case .reopen: _ = controller.applicationShouldHandleReopen(application, hasVisibleWindows: false)
-                }
-            }
-            events.removeAll()
+        func replay(to controller: HostApplication) {
+            controller.handle(requests)
+            requests.removeAll()
         }
     }
 
@@ -131,7 +122,7 @@ import Synchronization
                 }
             }
             application.activate()
-            startup.replay(to: controller, application: application)
+            startup.replay(to: controller)
         } catch { fail(error, resultURL: options.startupResultURL) }
     }
 
