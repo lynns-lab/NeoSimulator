@@ -128,7 +128,13 @@ package final class DeviceScreenViewController: NSViewController, NSMenuItemVali
         previewStack.setCustomSpacing(20, after: deviceRuntime)
         previewStack.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(previewStack)
+        // Let a scrollable compact preview reserve room for its controls while the main pane remains resizable.
+        let top = previewStack.topAnchor.constraint(greaterThanOrEqualTo: view.topAnchor)
+        let bottom = previewStack.bottomAnchor.constraint(lessThanOrEqualTo: view.bottomAnchor)
+        top.priority = .defaultHigh
+        bottom.priority = .defaultHigh
         NSLayoutConstraint.activate([
+            top, bottom,
             deviceImage.widthAnchor.constraint(equalToConstant: 192),
             deviceImage.heightAnchor.constraint(equalToConstant: 192),
             viewScreen.widthAnchor.constraint(greaterThanOrEqualToConstant: 112),

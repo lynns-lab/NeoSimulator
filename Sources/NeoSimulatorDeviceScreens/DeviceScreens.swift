@@ -714,6 +714,7 @@ private final class PendingCompactWindowController: NSWindowController, NSToolba
     private let loadingView = NSView()
     private let previewRoot = NSViewController()
     private let status = NSTextField(wrappingLabelWithString: "")
+    private let statusArea = NSView()
     private var closeObservation: (any NSObjectProtocol)?
     private let showMain: () -> Void
     private let deviceMenu: (NSWindow) -> NSMenu
@@ -756,17 +757,32 @@ private final class PendingCompactWindowController: NSWindowController, NSToolba
         previewRoot.addChild(preview)
         status.alignment = .center
         status.textColor = .secondaryLabelColor
-        status.isHidden = true
-        let stack = NSStackView(views: [preview.view, status])
+        status.translatesAutoresizingMaskIntoConstraints = false
+        statusArea.addSubview(status)
+        statusArea.isHidden = true
+        let stack = NSStackView(views: [preview.view, statusArea])
         stack.orientation = .vertical
         stack.alignment = .width
         stack.translatesAutoresizingMaskIntoConstraints = false
-        previewRoot.view.addSubview(stack)
+        let scroll = NSScrollView()
+        scroll.drawsBackground = false
+        scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
+        scroll.documentView = stack
+        previewRoot.view = scroll
+        let viewport = scroll.contentView
+        let fit = stack.heightAnchor.constraint(equalTo: viewport.heightAnchor)
+        fit.priority = .fittingSizeCompression
         NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: previewRoot.view.leadingAnchor),
-            stack.trailingAnchor.constraint(equalTo: previewRoot.view.trailingAnchor),
-            stack.topAnchor.constraint(equalTo: previewRoot.view.topAnchor),
-            stack.bottomAnchor.constraint(equalTo: previewRoot.view.bottomAnchor),
+            status.leadingAnchor.constraint(equalTo: statusArea.leadingAnchor, constant: 16),
+            status.trailingAnchor.constraint(equalTo: statusArea.trailingAnchor, constant: -16),
+            status.topAnchor.constraint(equalTo: statusArea.topAnchor),
+            status.bottomAnchor.constraint(equalTo: statusArea.bottomAnchor, constant: -16),
+            stack.leadingAnchor.constraint(equalTo: viewport.leadingAnchor),
+            stack.widthAnchor.constraint(equalTo: viewport.widthAnchor),
+            stack.topAnchor.constraint(equalTo: viewport.topAnchor),
+            stack.heightAnchor.constraint(greaterThanOrEqualTo: viewport.heightAnchor),
+            fit,
         ])
         progress.style = .spinning
         progress.translatesAutoresizingMaskIntoConstraints = false
@@ -799,13 +815,17 @@ private final class PendingCompactWindowController: NSWindowController, NSToolba
 
     func showFailure(_ error: any Error) {
         progress.stopAnimation(nil)
-        status.stringValue = error.localizedDescription
-        status.isHidden = false
+        let failure = error as? any LocalizedError
+        status.stringValue = [error.localizedDescription, failure?.failureReason, failure?.recoverySuggestion]
+            .compactMap { $0 }.joined(separator: "\n\n")
+        statusArea.isHidden = false
         preparedWindow.contentViewController = previewRoot
+        previewRoot.view.layoutSubtreeIfNeeded()
+        statusArea.scrollToVisible(statusArea.bounds)
     }
 
     func showLoading() {
-        status.isHidden = true
+        statusArea.isHidden = true
         preparedWindow.contentViewController = nil
         preparedWindow.contentView = loadingView
         progress.startAnimation(nil)

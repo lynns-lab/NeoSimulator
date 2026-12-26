@@ -176,6 +176,34 @@ extension ManagerModelTests {
         compactWindow.close()
     }
 
+    @Test func aCompactPreviewCanRetryAfterALongScreenFailure() async throws {
+        _ = NSApplication.shared
+        let device = simulator()
+        let model = SimulatorManagerModel(source: ManagerModelSource(devices: [device]))
+        model.registry.stopReading()
+        await model.refresh()
+        let screens = DeviceScreens(model: model)
+        let controller = ManagerWindowController(model: model, screens: screens, menus: MenuController(application: nil))
+        controller.window?.setFrameAutosaveName("")
+        defer { controller.window?.close() }
+        screens.prepareCompactWindow(for: device)
+        let window = try #require(screens.compactWindow(for: device.id))
+        defer { window.close() }
+        window.setContentSize(NSSize(width: 300, height: 400))
+        let suggestion = String(repeating: "Wait for Xcode’s device connections to finish. ", count: 4)
+        let error = DeviceIOError(category: .temporary, identifier: "fixture", message: "Could not open the screen.",
+                                  recoverySuggestion: suggestion)
+        screens.showCompactWindowFailure(error, for: device.id)
+        let content = try #require(window.contentView)
+        content.layoutSubtreeIfNeeded()
+        let views = inspectorViews(content)
+        let retry = try #require(views.compactMap { $0 as? NSButton }.first { $0.title == "View Screen" })
+        let message = try #require(views.compactMap { $0 as? NSTextField }.first { $0.stringValue.contains(suggestion) })
+        let center = retry.convert(NSPoint(x: retry.bounds.midX, y: retry.bounds.midY), to: content.superview)
+        #expect(content.hitTest(center) === retry)
+        #expect(message.visibleRect.contains(message.bounds))
+    }
+
     @Test func artworkResolvesXcodeBeforeOpeningAScreen() async throws {
         let device = simulator(deviceSet: "/tmp/artwork-device-set")
         let source = ManagerModelSource(devices: [device])

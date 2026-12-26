@@ -76,15 +76,20 @@ package final class CoreDeviceRecordDiscovery<Source: CoreDeviceRecordSource> {
 
     /// Waits for the simulator's record whatever it says, until `limit`.
     package func record(limit: Duration) async throws -> Source.Record {
+        // A CoreDevice read may outlive the screen. Both the deadline and the caller can end the wait for it.
         let waiting = Task { try await wait { $0 } }
-        return try await withTaskCancellationHandler {
-            guard await waiting.ends(before: ContinuousClock.now + limit) else {
-                waiting.cancel()
-                throw DeviceIOError.temporary("coredevice-record", "CoreDevice has not listed this simulator yet.")
+        defer { waiting.cancel() }
+        return try await withThrowingTaskGroup(of: Source.Record.self) { group in
+            group.addTask { try await CoreDeviceRuntime.preparedValue(of: waiting) }
+            group.addTask {
+                try await Task.sleep(for: limit)
+                throw DeviceIOError(category: .temporary, identifier: "coredevice-record",
+                    message: "CoreDevice didn’t list this simulator in time.",
+                    recoverySuggestion: "Try opening the screen again. If the simulator is still missing, wait until Xcode’s device connections are idle to avoid interrupting them. Then quit CoreDeviceService in Activity Monitor and retry.")
             }
-            return try await waiting.value
-        } onCancel: {
-            waiting.cancel()
+            defer { group.cancelAll() }
+            guard let record = try await group.next() else { throw CancellationError() }
+            return record
         }
     }
 
