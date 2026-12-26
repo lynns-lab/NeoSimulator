@@ -59,89 +59,132 @@ package final class DeviceSidebarModel {
         case loading, empty, noMatches(String), failure(String)
     }
 
-    private static let selectionKey = "SidebarSelectedDevices"
-    private static let collapsedGroupsKey = "SidebarCollapsedSectionIDs"
+    @MainActor @Observable
+    final class Listing {
+        let manager: SimulatorManagerModel
+        private let defaults: UserDefaults
+        var kindFilter = KindFilter.all
+        var availabilityFilter = AvailabilityFilter.all
+        var familyFilter: String?
+        var query = ""
+        var options: DeviceBrowserPresentation.Options {
+            didSet { options.save(to: defaults) }
+        }
 
-    var kindFilter = KindFilter.all
-    var availabilityFilter = AvailabilityFilter.all
-    var familyFilter: String?
-    var query = ""
-    var options: DeviceBrowserPresentation.Options {
-        didSet { options.save(to: defaults) }
+        init(manager: SimulatorManagerModel, defaults: UserDefaults) {
+            self.manager = manager
+            self.defaults = defaults
+            options = DeviceBrowserPresentation.Options(defaults: defaults)
+        }
+
+        var isFiltering: Bool { kindFilter != .all || availabilityFilter != .all || familyFilter != nil }
+
+        /// The same inventory and DeviceKit values drive the order and the cells.
+        var snapshot: (inventory: [InventoryDevice], activeStates: DeviceActiveStates, presentation: DeviceBrowserPresentation) {
+            access(keyPath: \.snapshot)
+            let inventory = manager.inventory
+            let activeStates = manager.activeStates
+            let presentation = DeviceBrowserPresentation(devices: filter(inventory), sortOrder: options.sortOrder,
+                                                         activeStates: activeStates)
+            return (inventory, activeStates, presentation)
+        }
+
+        /// Relative section names and localized ordering also depend on system settings outside Observation.
+        func calendarOrLocaleDidChange() {
+            withMutation(keyPath: \.snapshot) {}
+        }
+
+        private func filter(_ devices: [InventoryDevice]) -> [InventoryDevice] {
+            let query = query.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard isFiltering || !query.isEmpty else { return devices }
+            return devices.filter {
+                kindFilter.includes($0) && availabilityFilter.includes($0)
+                    && (familyFilter == nil || $0.filterCategory == familyFilter)
+                    && (query.isEmpty || $0.name.localizedStandardContains(query)
+                        || ($0.operatingSystem?.localizedStandardContains(query) ?? false)
+                        || ($0.modelName?.localizedStandardContains(query) ?? false))
+            }
+        }
+
+        /// The families the filter offers, which are those of every device.
+        var families: [String] { Set(manager.inventory.map(\.filterCategory)).sorted() }
     }
+
+    /// Selection survives filters, collapsed groups and temporary absences from the inventory.
+    @MainActor @Observable
+    package final class Selection {
+        private static let selectionKey = "SidebarSelectedDevices"
+        private let listing: Listing
+        private let defaults: UserDefaults
+        private var manager: SimulatorManagerModel { listing.manager }
+
+        /// The selection as the user left it, which can name devices that are gone.
+        package private(set) var savedIDs: Set<DeviceInventoryID> {
+            didSet {
+                guard savedIDs != oldValue,
+                      let data = try? PropertyListEncoder().encode(savedIDs) else { return }
+                defaults.set(data, forKey: Self.selectionKey)
+            }
+        }
+
+        init(listing: Listing, defaults: UserDefaults) {
+            self.listing = listing
+            self.defaults = defaults
+            savedIDs = defaults.data(forKey: Self.selectionKey)
+                .flatMap { try? PropertyListDecoder().decode(Set<DeviceInventoryID>.self, from: $0) } ?? []
+        }
+
+        package func replace(with identifiers: Set<DeviceInventoryID>) {
+            savedIDs = identifiers
+        }
+
+        private var listedModels: [DeviceModel] {
+            let selected = savedIDs
+            guard !selected.isEmpty else { return [] }
+            return manager.registry.devices.filter { selected.contains($0.id) }
+        }
+
+        /// The selected devices that the inventory still has.
+        package var identifiers: Set<DeviceInventoryID> {
+            Set(listedModels.map(\.id))
+        }
+
+        /// The selected devices in the sidebar's order.
+        package var devices: [InventoryDevice] {
+            let selected = listedModels.map(\.inventory)
+            guard selected.count > 1 else { return selected }
+            return DeviceBrowserPresentation(devices: selected,
+                                             sortOrder: listing.options.sortOrder, activeStates: manager.activeStates).devices
+        }
+
+        /// The device that the window describes, when one alone is selected.
+        package var device: InventoryDevice? {
+            let models = listedModels
+            return models.count == 1 ? models.first?.inventory : nil
+        }
+    }
+
+    let listing: Listing
+    package let selection: Selection
+    private static let collapsedGroupsKey = "SidebarCollapsedSectionIDs"
+    private let defaults: UserDefaults
     private(set) var collapsedGroups: Set<String> {
         didSet { if collapsedGroups != oldValue { defaults.set(collapsedGroups.sorted(), forKey: Self.collapsedGroupsKey) } }
     }
-    /// The selection as the user left it, which can name devices that are gone.
-    package private(set) var savedSelection: Set<DeviceInventoryID> {
-        didSet {
-            guard savedSelection != oldValue,
-                  let data = try? PropertyListEncoder().encode(savedSelection) else { return }
-            defaults.set(data, forKey: Self.selectionKey)
-        }
-    }
-    @ObservationIgnored let manager: SimulatorManagerModel
-    @ObservationIgnored private let defaults: UserDefaults
 
     package init(manager: SimulatorManagerModel, defaults: UserDefaults) {
-        self.manager = manager
         self.defaults = defaults
-        options = DeviceBrowserPresentation.Options(defaults: defaults)
+        listing = Listing(manager: manager, defaults: defaults)
+        selection = Selection(listing: listing, defaults: defaults)
         collapsedGroups = Set(defaults.stringArray(forKey: Self.collapsedGroupsKey) ?? [])
-        savedSelection = defaults.data(forKey: Self.selectionKey)
-            .flatMap { try? PropertyListDecoder().decode(Set<DeviceInventoryID>.self, from: $0) } ?? []
     }
-
-    private var selectedModels: [DeviceModel] {
-        let selected = savedSelection
-        guard !selected.isEmpty else { return [] }
-        return manager.registry.devices.filter { selected.contains($0.id) }
-    }
-
-    /// The selected devices that the inventory still has.
-    package var selectedIdentifiers: Set<DeviceInventoryID> {
-        Set(selectedModels.map(\.id))
-    }
-
-    /// The selected devices in the sidebar's order.
-    package var selectedDevices: [InventoryDevice] {
-        let selected = selectedModels.map(\.inventory)
-        guard selected.count > 1 else { return selected }
-        return DeviceBrowserPresentation(devices: selected,
-                                         sortOrder: options.sortOrder, activeStates: manager.activeStates).devices
-    }
-
-    /// The device that the window describes, when one alone is selected.
-    package var selectedDevice: InventoryDevice? {
-        let models = selectedModels
-        return models.count == 1 ? models.first?.inventory : nil
-    }
-
-    var isFiltering: Bool { kindFilter != .all || availabilityFilter != .all || familyFilter != nil }
-
-    var filteredDevices: [InventoryDevice] {
-        let query = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        return manager.inventory.filter {
-            kindFilter.includes($0) && availabilityFilter.includes($0)
-                && (familyFilter == nil || $0.filterCategory == familyFilter)
-                && (query.isEmpty || $0.name.localizedStandardContains(query)
-                    || ($0.operatingSystem?.localizedStandardContains(query) ?? false)
-                    || ($0.modelName?.localizedStandardContains(query) ?? false))
-        }
-    }
-
-    /// The families the filter offers, which are those of every device.
-    var families: [String] { Set(manager.inventory.map(\.filterCategory)).sorted() }
 
     var status: Status {
-        guard manager.inventory.isEmpty else { return .noMatches(query) }
+        let manager = listing.manager
+        guard manager.registry.devices.isEmpty else { return .noMatches(listing.query) }
         if manager.isRefreshingInventory || manager.isBusy { return .loading }
         if let issue = manager.backgroundIssue { return .failure(issue) }
         return .empty
-    }
-
-    package func select(_ identifiers: Set<DeviceInventoryID>) {
-        savedSelection = identifiers
     }
 
     func setCollapsed(_ collapsed: Bool, group: String) {
@@ -149,6 +192,6 @@ package final class DeviceSidebarModel {
     }
 
     func retryInventory() {
-        Task { [manager] in await manager.retryInventory() }
+        Task { [manager = listing.manager] in await manager.retryInventory() }
     }
 }

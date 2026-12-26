@@ -602,7 +602,7 @@ extension ManagerModelTests {
         controller.selectDevice(second.id)
         try await wait { shows(second.name) }
         #expect(!shows(first.name))
-        controller.sidebar.model.select([])
+        controller.sidebar.model.selection.replace(with: [])
         controller.sidebar.update()
         try await wait { inspector.isHidden }
         controller.selectDevice(first.id)

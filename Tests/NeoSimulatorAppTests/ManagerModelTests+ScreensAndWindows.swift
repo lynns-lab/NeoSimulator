@@ -1009,18 +1009,45 @@ extension ManagerModelTests {
         model.registry.stopReading()
         await model.refresh()
         let sidebar = DeviceSidebarModel(manager: model, defaults: defaults)
-        sidebar.options.sortOrder = .name
-        sidebar.query = "Alpha"
-        sidebar.select([first.id, second.id])
-        #expect(sidebar.filteredDevices.isEmpty)
-        #expect(sidebar.selectedIdentifiers == [first.id])
-        #expect(sidebar.selectedDevice?.id == first.id)
-        #expect(sidebar.selectedDevices.map(\.id) == [first.id])
+        sidebar.listing.options.sortOrder = .name
+        sidebar.listing.query = "Alpha"
+        sidebar.selection.replace(with: [first.id, second.id])
+        #expect(sidebar.listing.snapshot.presentation.devices.isEmpty)
+        #expect(sidebar.selection.identifiers == [first.id])
+        #expect(sidebar.selection.device?.id == first.id)
+        #expect(sidebar.selection.devices.map(\.id) == [first.id])
 
         await source.setDevices([first, second])
         await model.refresh()
-        #expect(sidebar.selectedDevice == nil)
-        #expect(sidebar.selectedDevices.map(\.id) == [second.id, first.id])
+        #expect(sidebar.selection.device == nil)
+        #expect(sidebar.selection.devices.map(\.id) == [second.id, first.id])
+    }
+
+    @Test func revealingADeviceUsesTheLatestRowsBeforeTheNextRunLoopTurn() throws {
+        _ = NSApplication.shared
+        let domain = "NeoSimulator.SidebarFixture.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: domain))
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let first = simulator(name: "Alpha", state: .shutDown)
+        let second = simulator(deviceSet: "/tmp/OtherDeviceSet", name: "Bravo", state: .shutDown)
+        let model = SimulatorManagerModel(source: ManagerModelSource(devices: []))
+        model.registry.stopReading()
+        model.registry.apply(.init(devices: [first], issues: []))
+        let sidebar = DeviceSidebarViewController(model: DeviceSidebarModel(manager: model, defaults: defaults),
+            screens: DeviceScreens(model: model), artworkCache: DeviceArtworkCache())
+        sidebar.select(first.id)
+        #expect(sidebar.visibleSelectedDevices.map(\.id) == [first.id])
+        model.registry.apply(.init(devices: [first, second], issues: []))
+        sidebar.select(second.id)
+        #expect(sidebar.visibleSelectedDevices.map(\.id) == [second.id])
+        sidebar.model.listing.query = "Alpha"
+        sidebar.select(second.id)
+        #expect(sidebar.visibleSelectedDevices.isEmpty)
+        #expect(sidebar.model.selection.device?.id == second.id)
+        sidebar.model.listing.query = ""
+        sidebar.model.listing.options.showGroups = false
+        sidebar.select(second.id)
+        #expect(sidebar.visibleSelectedDevices.map(\.id) == [second.id])
     }
 
     @Test func browserRestoresPanesAndSelectionWhenInventoryArrives() async throws {

@@ -38,8 +38,8 @@ extension ManagerModelTests {
             model: manager, screens: screens, menus: MenuController(application: nil))
         controller.window?.setFrameAutosaveName("")
         defer { controller.window?.close() }
-        controller.sidebar.model.kindFilter = .physical
-        #expect(controller.sidebar.model.filteredDevices.map(\.id) == [device.id])
+        controller.sidebar.model.listing.kindFilter = .physical
+        #expect(controller.sidebar.model.listing.snapshot.presentation.devices.map(\.id) == [device.id])
         controller.selectDevice(device.id)
         let content = try #require(controller.window?.contentView)
         let button = try #require(inspectorViews(content).compactMap { $0 as? NSButton }.first { $0.title == "Pair" })

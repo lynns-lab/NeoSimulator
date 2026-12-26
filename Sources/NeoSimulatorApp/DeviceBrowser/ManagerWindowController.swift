@@ -24,7 +24,7 @@ final class ManagerWindowController: NSWindowController, NSToolbarDelegate, NSTo
     private(set) lazy var deviceScreenViewController: DeviceScreenViewController = {
         let pane = DeviceScreenViewController(model: model, screens: screens, artworkCache: artworkCache)
         pane.onViewScreen = { [weak self] in
-            guard let self, let device = sidebar.model.selectedDevice else { return }
+            guard let self, let device = sidebar.model.selection.device else { return }
             if model.needsHostPairing(device) {
                 deviceActions.pairDevice(device)
             } else {
@@ -71,7 +71,7 @@ final class ManagerWindowController: NSWindowController, NSToolbarDelegate, NSTo
     }()
     private let inspectorIdentifier = InspectorViewController.toolbarIdentifier
     /// The window's selection, which the sidebar makes.
-    var selectedIdentifiers: Set<DeviceInventoryID> { sidebar.model.selectedIdentifiers }
+    var selectedIdentifiers: Set<DeviceInventoryID> { sidebar.model.selection.identifiers }
     private let defaults: UserDefaults
     private var sidebarObservation: NSKeyValueObservation?
     private var toolbarAppearanceObservation: NSKeyValueObservation?
@@ -203,7 +203,7 @@ final class ManagerWindowController: NSWindowController, NSToolbarDelegate, NSTo
     func resumeInspectorAfterCancelledQuit() { inspectorController.resumeAfterCancelledQuit() }
 
     private func updateSelection() {
-        let selections = sidebar.model.selectedDevices
+        let selections = sidebar.model.selection.devices
         let selectedDevice = selections.count == 1 ? selections.first : nil
         window?.title = selectedDevice?.name ?? "NeoSimulator"
         window?.subtitle = selectedDevice?.operatingSystem ?? ""
@@ -233,7 +233,7 @@ final class ManagerWindowController: NSWindowController, NSToolbarDelegate, NSTo
                                 preserving presentation: SimulatorScreenRestoration.Presentation? = nil) async throws {
         try Task.checkCancellation()
         guard !screens.isQuitting, let screen = screens.screen(for: identifier) else { return }
-        if sidebar.model.savedSelection.isEmpty, presentationIntent.revision == 0, purpose != .requested {
+        if sidebar.model.selection.savedIDs.isEmpty, presentationIntent.revision == 0, purpose != .requested {
             selectDevice(identifier)
             requestPresentation(.main)
         }
@@ -323,7 +323,7 @@ final class ManagerWindowController: NSWindowController, NSToolbarDelegate, NSTo
         for item in window?.toolbar?.items ?? [] {
             switch item.itemIdentifier {
             case moreIdentifier:
-                item.isHidden = sidebar.model.selectedDevice == nil
+                item.isHidden = sidebar.model.selection.device == nil
                 item.isEnabled = validateToolbarItem(item)
             case compactIdentifier:
                 item.isHidden = !hasScreen
@@ -383,7 +383,7 @@ final class ManagerWindowController: NSWindowController, NSToolbarDelegate, NSTo
     }
 
     private func showCompactScreen(for identifier: DeviceInventoryID) {
-        guard let device = sidebar.model.selectedDevice, device.id == identifier else { return }
+        guard let device = sidebar.model.selection.device, device.id == identifier else { return }
         screens.prepareCompactWindow(for: device)
         requestPresentation(.compact)
         Task { [weak self] in
@@ -419,7 +419,7 @@ final class ManagerWindowController: NSWindowController, NSToolbarDelegate, NSTo
 
     func validateToolbarItem(_ item: NSToolbarItem) -> Bool {
         if item.itemIdentifier == moreIdentifier {
-            return sidebar.model.selectedDevice != nil && window?.attachedSheet == nil
+            return sidebar.model.selection.device != nil && window?.attachedSheet == nil
         }
         if item.itemIdentifier == compactIdentifier {
             return deviceScreenViewController.liveDeviceIdentifier != nil && window?.attachedSheet == nil
@@ -467,7 +467,7 @@ final class ManagerWindowController: NSWindowController, NSToolbarDelegate, NSTo
             item.menu = NSMenu(title: "Device Actions")
             item.menu.autoenablesItems = false
             item.menu.delegate = self
-            item.isHidden = sidebar.model.selectedDevice == nil
+            item.isHidden = sidebar.model.selection.device == nil
             moreItem = item
             return item
         }
@@ -508,7 +508,7 @@ final class ManagerWindowController: NSWindowController, NSToolbarDelegate, NSTo
     func menuNeedsUpdate(_ menu: NSMenu) {
         guard menu === moreItem?.menu else { return }
         menu.removeAllItems()
-        guard let device = sidebar.model.selectedDevice else { return }
+        guard let device = sidebar.model.selection.device else { return }
         deviceActions.populateScreenMenu(menu, for: device)
     }
 }
