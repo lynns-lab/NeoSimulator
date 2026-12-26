@@ -1,4 +1,5 @@
 import AppKit
+import CoreVideo
 import Foundation
 @testable import NeoSimulatorApp
 @testable import NeoSimulatorDeviceIO
@@ -197,16 +198,27 @@ extension ManagerModelTests {
                                                           .pixelFormat: 0x42475241]))
         receive?(DeviceThumbnailFrame(surface: surface))
         #expect(store.frame(for: identifier)?.surface === surface)
+        let previous = try #require(receive)
         store.update(visible: [], inventory: inventory)
         #expect(source.stops == 1)
         #expect(store.frame(for: identifier) == nil)
-        try await wait { store.image(for: identifier) != nil }
+        // The row can come back while its snapshot is still being drawn.
+        receive = nil
+        store.update(visible: [identifier], inventory: inventory)
+        try await wait { receive != nil && store.image(for: identifier) != nil }
         let image = try #require(store.image(for: identifier))
         #expect(image.width == 48 && image.height == 96)
         // A queued callback from the stopped subscription cannot replace the frozen image.
-        receive?(DeviceThumbnailFrame(surface: surface))
+        previous(DeviceThumbnailFrame(surface: surface))
         #expect(store.frame(for: identifier) == nil)
         #expect(store.image(for: identifier) === image)
+        receive?(DeviceThumbnailFrame(surface: surface))
+        #expect(store.frame(for: identifier)?.surface === surface)
+        #expect(store.image(for: identifier) == nil)
+        store.update(visible: [], inventory: inventory)
+        store.update(visible: [identifier], inventory: inventory)
+        store.update(visible: [], inventory: inventory)
+        try await wait { store.image(for: identifier) != nil }
         store.update(visible: [], inventory: [:])
         #expect(store.image(for: identifier) == nil)
     }
@@ -245,7 +257,8 @@ extension ManagerModelTests {
         #expect(attempts == 3 && sources[3]?.stops == 1)
     }
 
-    @Test func frozenThumbnailsKeepTheDeviceBezelAndRotation() async throws {
+    @Test(arguments: [(kCVPixelFormatType_32BGRA, 4), (kCVPixelFormatType_64RGBALE, 8)])
+    func frozenThumbnailsKeepTheDeviceBezelAndRotation(pixelFormat: OSType, bytesPerElement: Int) async throws {
         let context = try #require(CGContext(data: nil, width: 12, height: 24, bitsPerComponent: 8,
             bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!,
             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
@@ -254,13 +267,17 @@ extension ManagerModelTests {
         let bezel = try #require(context.makeImage())
         let chrome = DeviceThumbnailChrome(image: bezel, mask: nil, size: CGSize(width: 120, height: 240),
             displayRect: CGRect(x: 20, y: 40, width: 80, height: 160), cornerRadius: 0)
-        let surface = try #require(IOSurface(properties: [.width: 80, .height: 160, .bytesPerElement: 4,
-                                                         .pixelFormat: 0x42475241]))
-        IOSurfaceLock(surface, [], nil)
-        IOSurfaceGetBaseAddress(surface).initializeMemory(as: UInt8.self, repeating: 255,
-                                                          count: IOSurfaceGetAllocSize(surface))
-        IOSurfaceUnlock(surface, [], nil)
+        let surface = try #require(IOSurface(properties: [.width: 80, .height: 160, .bytesPerElement: bytesPerElement,
+                                                         .pixelFormat: pixelFormat]))
+        func fillSurface(with value: UInt8) {
+            IOSurfaceLock(surface, [], nil)
+            IOSurfaceGetBaseAddress(surface).initializeMemory(as: UInt8.self, repeating: value,
+                                                              count: IOSurfaceGetAllocSize(surface))
+            IOSurfaceUnlock(surface, [], nil)
+        }
+        fillSurface(with: 255)
         let image = try await DeviceThumbnailFrame(surface: surface, rotation: .pi / 2, chrome: chrome).snapshot()
+        fillSurface(with: 0)
         #expect(image.width == 96 && image.height == 48)
         let pixels = NSBitmapImageRep(cgImage: image)
         let edge = try #require(pixels.colorAt(x: 2, y: 2)?.usingColorSpace(.deviceRGB))
