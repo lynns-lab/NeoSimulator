@@ -333,7 +333,7 @@ package final class ExternalDisplayWindowController: NSWindowController, NSWindo
     package func windowDidExitFullScreen(_ notification: Notification) {
         guard let geometry = fitting.didExitFullScreen(defaultScale: display.renderScale) else { return }
         showDisplay(at: geometry.scale)
-        window?.setFrameOrigin(geometry.origin)
+        window?.setFrameOrigin(geometry.frame.origin)
         moveWindowOntoScreen()
     }
 

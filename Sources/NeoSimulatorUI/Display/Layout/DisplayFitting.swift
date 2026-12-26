@@ -18,9 +18,8 @@ package final class DisplayFitting {
     private var isLiveResizing = false
     /// App resize mode sends point geometry to the guest; its framebuffer keeps scale 1.
     package var scalesDisplay = true
-    /// The display's scale and the window's origin when the window entered
-    /// full screen, which Simulator.app restores when the window leaves it.
-    private var geometryBeforeFullScreen: (scale: CGFloat?, origin: NSPoint)?
+    /// The display scale and window frame to restore after full screen.
+    private var geometryBeforeFullScreen: (scale: CGFloat?, frame: NSRect)?
     /// An embedded presentation may preserve a fixed scale after a native size change.
     package var onNaturalSizeChange: (() -> Void)?
 
@@ -41,7 +40,7 @@ package final class DisplayFitting {
         size = display.size(for: 1)
         if scalesDisplay, let geometry = geometryBeforeFullScreen, geometry.scale == nil {
             // Keep the returning primary's scale before full-screen fitting overwrites it.
-            geometryBeforeFullScreen = (display.renderScale, geometry.origin)
+            geometryBeforeFullScreen = (display.renderScale, geometry.frame)
         }
         observe()
     }
@@ -88,7 +87,7 @@ package final class DisplayFitting {
     package func willEnterFullScreen() {
         isFullScreen = true
         guard let window = content.window else { return }
-        geometryBeforeFullScreen = (scalesDisplay ? display.renderScale : nil, window.frame.origin)
+        geometryBeforeFullScreen = (scalesDisplay ? display.renderScale : nil, window.frame)
     }
 
     package func didFailToEnterFullScreen() {
@@ -96,13 +95,12 @@ package final class DisplayFitting {
         geometryBeforeFullScreen = nil
     }
 
-    /// Leaves full screen, returning the display's scale and the window's
-    /// origin from before it, which the window returns to.
-    package func didExitFullScreen(defaultScale: CGFloat) -> (scale: CGFloat, origin: NSPoint)? {
+    /// Returns the scale and frame from before the full-screen transition.
+    package func didExitFullScreen(defaultScale: CGFloat) -> (scale: CGFloat, frame: NSRect)? {
         isFullScreen = false
         defer { geometryBeforeFullScreen = nil }
         guard let geometry = geometryBeforeFullScreen else { return nil }
-        return (geometry.scale ?? defaultScale, geometry.origin)
+        return (geometry.scale ?? defaultScale, geometry.frame)
     }
 
     /// Stops following the display's size.

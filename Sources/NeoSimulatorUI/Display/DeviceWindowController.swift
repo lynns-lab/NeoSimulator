@@ -405,6 +405,7 @@ package final class DeviceWindowController: NSWindowController, DevicePresentati
     package func showCompactWindow() {
         guard !closed else { return }
         if hasPresentedCompactWindow, content.superview === compactContainer, let window {
+            if (window.tabbedWindows?.count ?? 0) > 1 { preservesPreviewFrame = true }
             presentCompactWindow(window)
             // Adding a tab can reduce the viewport without a window resize notification.
             if !content.isSizedToDisplay || display.renderScale > canvasFitScale { resizeDisplay() }
@@ -1746,9 +1747,14 @@ package final class DeviceWindowController: NSWindowController, DevicePresentati
         if session.isResizingApp {
             displays.full(for: session.primaryDisplay).setRenderScale(geometry.scale)
             resizeDisplay()
+            window?.setFrameOrigin(geometry.frame.origin)
+        } else if preservesPreviewFrame {
+            setFrame(geometry.frame)
+            resizeDisplay()
+        } else {
+            showDisplay(at: geometry.scale)
+            window?.setFrameOrigin(geometry.frame.origin)
         }
-        else { showDisplay(at: geometry.scale) }
-        window?.setFrameOrigin(geometry.origin)
         // The screen the window was on may be gone, and the screen changes
         // that happened meanwhile did not move it.
         moveWindowOntoScreen()

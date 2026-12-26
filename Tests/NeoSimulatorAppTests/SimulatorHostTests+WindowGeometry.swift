@@ -552,6 +552,10 @@ extension SimulatorHostTests {
                             recordingStartDate: Date.now.addingTimeInterval(-10))
             #expect(controls.fittingSize.width > width)
             #expect(window.frame == frame)
+            controller.windowWillEnterFullScreen(Notification(name: NSWindow.willEnterFullScreenNotification, object: window))
+            window.setFrame(frame.insetBy(dx: -40, dy: -40), display: true)
+            controller.windowDidExitFullScreen(Notification(name: NSWindow.didExitFullScreenNotification, object: window))
+            #expect(window.frame == frame)
         }
 
         if !native {
@@ -609,6 +613,9 @@ extension SimulatorHostTests {
         display.naturalSize = NSSize(width: 320, height: 500)
         let controller = try makeController(display, features: [])
         defer { controller.invalidate() }
+        let controls = DeviceCanvasControls()
+        controller.canvasControls = controls
+        controls.update(supports: { _ in true }, isEnabled: { _ in true }, recordingTitle: "Record Screen")
         controller.showCompactWindow()
         let window = try #require(controller.window)
         let anchor = previewWindow()
@@ -621,6 +628,9 @@ extension SimulatorHostTests {
         controller.showCompactWindow()
         let content = try #require(controller.presentationViewController.view as? any DisplayContentView)
         #expect(display.size(for: display.renderScale).height <= content.availableDisplaySize.height + 1)
+        #expect(window.frame == frame)
+        controls.update(supports: { _ in true }, isEnabled: { _ in true }, recordingTitle: "Stop Recording",
+                        recordingStartDate: Date.now.addingTimeInterval(-10))
         #expect(window.frame == frame)
     }
 
