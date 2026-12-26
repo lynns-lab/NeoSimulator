@@ -530,6 +530,11 @@ extension SimulatorHostTests {
         #expect(window.frame == frame)
         try await wait { !controller.session.isBusy && (busy || controller.session.orientation == .portrait) }
         #expect(window.frame == frame)
+        if busy {
+            display.guestInterfaceAngle = 0
+            #expect(controller.session.followGuestInterfaceOrientation(enabled: true))
+            #expect(window.frame == frame)
+        }
         if mode != "rotate-before-retry" {
             controller.showCompactWindow()
             try await wait { !controller.session.isBusy && controller.session.orientation == .portrait }

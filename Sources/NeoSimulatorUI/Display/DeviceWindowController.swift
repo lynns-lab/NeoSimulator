@@ -508,10 +508,10 @@ package final class DeviceWindowController: NSWindowController, DevicePresentati
         display.onPropertiesChange = { [weak self] in self?.displayPropertiesChanged() }
         session.onDisplayRotation = { [weak self, weak session] angle, update in
             guard let self, let session, self.session === session else { update(); return }
-            // A rotation before the initial read starts supersedes the preview's placement.
-            if self.orientationRead != .reading { self.finishPreview() }
-            let previous = self.content.rotationSnapshot
             let rotation = angle - session.displayAngle
+            // A rotation before the initial read starts supersedes the preview's placement.
+            if rotation != 0, self.orientationRead != .reading { self.finishPreview() }
+            let previous = self.content.rotationSnapshot
             let untouched = self.initialPlacement.map { self.window?.frame == $0.frame } ?? false
             // AppKit may flush during display layout or magnification. Commit the rotated
             // content and its compensating animation together so the final pose cannot flash first.
