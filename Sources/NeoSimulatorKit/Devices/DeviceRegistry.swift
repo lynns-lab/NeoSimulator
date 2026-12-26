@@ -12,7 +12,11 @@ import Observation
 @MainActor @Observable
 public final class DeviceRegistry {
     /// The listed devices, in inventory order. This is empty until the first ``refresh()`` publishes.
-    public private(set) var devices: [DeviceModel] = []
+    public private(set) var devices: [DeviceModel] = [] {
+        didSet {
+            for (index, device) in devices.enumerated() { entries[device.id]?.index = index }
+        }
+    }
     /// The inventory sources that the last read could not read. What only they list stays in `devices`.
     package private(set) var inventoryIssues: [DeviceInventoryIssue] = []
 
@@ -22,10 +26,15 @@ public final class DeviceRegistry {
     @ObservationIgnored package var backgroundServiceCatalog = BackgroundServiceCatalog.builtIn {
         didSet {
             guard backgroundServiceCatalog != oldValue else { return }
-            for model in models.values { model.backgroundServices.catalogDidChange() }
+            for entry in entries.values { entry.model.backgroundServices.catalogDidChange() }
         }
     }
-    @ObservationIgnored private var models: [DeviceInventoryID: DeviceModel] = [:]
+    private struct Entry {
+        let model: DeviceModel
+        /// A device known only through an open session has no position in the inventory.
+        var index: Int?
+    }
+    @ObservationIgnored private var entries: [DeviceInventoryID: Entry] = [:]
     @ObservationIgnored private var readsStopped = false
     private struct InventoryRead {
         let task: Task<Void, any Error>
@@ -45,7 +54,13 @@ public final class DeviceRegistry {
     ///
     /// - Parameter id: The device's identity.
     /// - Returns: The device's model, or `nil` if the registry has none.
-    public func device(for id: DeviceInventoryID) -> DeviceModel? { models[id] }
+    public func device(for id: DeviceInventoryID) -> DeviceModel? { entries[id]?.model }
+
+    /// The requested devices that the inventory lists, in inventory order.
+    package func listedDevices(matching identifiers: Set<DeviceInventoryID>) -> [DeviceModel] {
+        let listed = devices
+        return identifiers.compactMap { entries[$0]?.index }.sorted().map { listed[$0] }
+    }
 
     /// Reads the inventory, and returns once a read that began after this call has been published. Callers during a read
     /// share the one read that follows it.
@@ -118,7 +133,7 @@ public final class DeviceRegistry {
 
     /// Marks every device's state out of date. Only what something holds through ``DeviceModel/keepCurrent(_:)`` reads now.
     public func revalidate() {
-        for model in models.values { model.revalidate() }
+        for entry in entries.values { entry.model.revalidate() }
     }
 
     /// Updates inventory while retaining existing models.
@@ -129,7 +144,7 @@ public final class DeviceRegistry {
         var listed: [DeviceModel] = []
         var seen: Set<DeviceInventoryID> = []
         for device in snapshot.devices where seen.insert(device.id).inserted {
-            let model = models[device.id]
+            let model = entries[device.id]?.model
             let current = Self.retainingUnreadValues(of: model?.inventory, in: device, snapshot: snapshot,
                                                      keepingState: connectedDuringRead.contains(device.id))
             let unreadSources = model?.sources.filter { snapshot.retains([$0]) } ?? []
@@ -147,10 +162,10 @@ public final class DeviceRegistry {
             if snapshot.retains(model.sources) { listed.append(model) }
             else {
                 model.retire()
-                models[model.id] = nil
+                entries[model.id] = nil
             }
         }
-        if listed.map(\.id) != devices.map(\.id) { devices = listed }
+        if !listed.elementsEqual(devices, by: { $0 === $1 }) { devices = listed }
         inventoryIssues = snapshot.issues
     }
 
@@ -175,7 +190,7 @@ public final class DeviceRegistry {
         else if case .simulator(let identifier, let path) = device.id.destination {
             model.follow(DeviceIOHub.shared.channel(for: .device(DeviceAddress(identifier: identifier, deviceSetPath: path))))
         }
-        models[device.id] = model
+        entries[device.id] = Entry(model: model)
         return model
     }
 
@@ -183,7 +198,8 @@ public final class DeviceRegistry {
     /// is the record that the session connected from, which can be newer than the last inventory read.
     package func presentedModel(of device: SimulatorDeviceSnapshot, ownerXcodeURL: URL?, channel: SimulatorDeviceChannel) -> DeviceModel {
         let id = DeviceInventoryID.simulator(device.id)
-        let model = models[id] ?? makeModel(.simulator(SimulatorHostDevice(presenting: device, ownerXcodeURL: ownerXcodeURL)), channel: channel)
+        let model = entries[id]?.model
+            ?? makeModel(.simulator(SimulatorHostDevice(presenting: device, ownerXcodeURL: ownerXcodeURL)), channel: channel)
         model.follow(channel)
         model.observeConnection(to: device)
         if reads[.simulators] != nil { connectedDuringRead.insert(id) }
@@ -191,29 +207,29 @@ public final class DeviceRegistry {
     }
 
     package func presentationEnded(of model: DeviceModel) {
-        guard !model.isPresented, !devices.contains(where: { $0 === model }), models[model.id] === model else { return }
-        models[model.id] = nil
+        guard !model.isPresented, let entry = entries[model.id], entry.index == nil, entry.model === model else { return }
+        entries[model.id] = nil
     }
 
     /// Stops the state reads running now and refuses new ones until ``resumeReading()``, without stopping any change.
     package func stopReading() {
         readsStopped = true
-        for model in models.values { model.stopReading() }
+        for entry in entries.values { entry.model.stopReading() }
     }
 
     package func resumeReading() {
         readsStopped = false
-        for model in models.values { model.resumeReading() }
+        for entry in entries.values { entry.model.resumeReading() }
     }
 
     package func finishReading() async {
         if let coreDeviceRead = reads[.coreDevice] { _ = await (coreDeviceRead.queued ?? coreDeviceRead.running).task.result }
-        for model in Array(models.values) { await model.finishReading() }
+        for entry in Array(entries.values) { await entry.model.finishReading() }
     }
 
     /// The accepted changes of one device, or of every device, that have not finished.
     package func writeTasks(for id: DeviceInventoryID?) -> [Task<Void, any Error>] {
-        guard let id else { return models.values.flatMap(\.writeTasks) }
-        return models[id]?.writeTasks ?? []
+        guard let id else { return entries.values.flatMap(\.model.writeTasks) }
+        return entries[id]?.model.writeTasks ?? []
     }
 }

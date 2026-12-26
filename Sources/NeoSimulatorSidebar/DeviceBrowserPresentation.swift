@@ -62,45 +62,66 @@ struct DeviceBrowserPresentation {
         }
     }
 
+    /// A selected subset needs the sidebar order even when a filter hides some of it.
+    static func orderedDevices(_ devices: [InventoryDevice], by order: SortOrder, activeStates: DeviceActiveStates,
+                               calendar: Calendar = .current, locale: Locale = .current, now: Date = .now) -> [InventoryDevice] {
+        if order == .recent {
+            let keys = sortKeys(devices, order: order, activeStates: activeStates, calendar: calendar, now: now)
+            return recentOrder(keys).map { devices[$0] }
+        }
+        return Self(devices: devices, sortOrder: order, activeStates: activeStates, calendar: calendar,
+                    locale: locale, now: now).devices
+    }
+
+    private static func recentOrder(_ rows: [SortKey]) -> [Int] {
+        rows.indices.sorted { rows[$0].precedes(rows[$1], order: .recent) }
+    }
+
     init(devices: [InventoryDevice], sortOrder: SortOrder, activeStates: DeviceActiveStates = DeviceActiveStates(),
          calendar: Calendar = .current, locale: Locale = .current, now: Date = .now) {
-        let formatter = DateFormatter()
-        formatter.calendar = calendar
-        formatter.locale = locale
-        formatter.timeZone = calendar.timeZone
-        formatter.dateStyle = .medium
-        formatter.timeStyle = .none
-        formatter.doesRelativeDateFormatting = true
+        let rows = Self.sortKeys(devices, order: sortOrder, activeStates: activeStates, calendar: calendar, now: now)
+        lazy var formatter: DateFormatter = {
+            let formatter = DateFormatter()
+            formatter.calendar = calendar
+            formatter.locale = locale
+            formatter.timeZone = calendar.timeZone
+            formatter.dateStyle = .medium
+            formatter.timeStyle = .none
+            formatter.doesRelativeDateFormatting = true
+            return formatter
+        }()
 
-        func key(_ device: InventoryDevice) -> String {
+        // Recent is already newest first. Only crossing a calendar day needs another localized title.
+        var day: (start: Date, title: String)?
+        func key(_ index: Int) -> String {
+            let row = rows[index]
             switch sortOrder {
-            case .availability: Self.isAvailable(device) ? "available" : "unavailable"
-            case .recent: Self.recentDate(device, now: now).map(formatter.string(from:)) ?? "Other"
-            case .name: Self.nameGroup(Self.reportedName(device))
-            case .fidelity: Self.reality(device)
-            case .platform: Self.platform(device)?.raw ?? "unknown"
-            case .operatingSystem:
-                (Self.platform(device)?.display ?? "Other") + " " + (Self.version(device) ?? "Other")
+            case .availability: return row.available ? "available" : "unavailable"
+            case .recent:
+                guard let date = row.date else { return "Other" }
+                if let day, date >= day.start { return day.title }
+                let title = formatter.string(from: date)
+                day = (calendar.startOfDay(for: date), title)
+                return title
+            case .name: return Self.nameGroup(row.name)
+            case .fidelity: return row.reality
+            case .platform: return row.platform?.raw ?? "unknown"
+            case .operatingSystem: return (row.platform?.display ?? "Other") + " " + (row.version ?? "Other")
             }
         }
 
-        let grouped = Dictionary(grouping: devices, by: key)
+        let indices = sortOrder == .recent ? Self.recentOrder(rows) : Array(rows.indices)
+        let grouped = Dictionary(grouping: indices, by: key)
         var keys = Array(grouped.keys)
         switch sortOrder {
         case .availability: keys.sort { $0 == "available" && $1 != "available" }
-        case .recent:
-            keys.sort {
-                let lhs = grouped[$0]?.first.flatMap { Self.recentDate($0, now: now) } ?? .distantPast
-                let rhs = grouped[$1]?.first.flatMap { Self.recentDate($0, now: now) } ?? .distantPast
-                return lhs > rhs
-            }
         case .fidelity: keys.sort { Self.realityTitle($0) < Self.realityTitle($1) }
         case .operatingSystem:
             keys.sort {
                 guard let lhs = grouped[$0]?.first, let rhs = grouped[$1]?.first else { return false }
-                let a = Self.platform(lhs)?.raw ?? "", b = Self.platform(rhs)?.raw ?? ""
+                let a = rows[lhs].platform?.raw ?? "", b = rows[rhs].platform?.raw ?? ""
                 if a != b { return a < b }
-                return Self.compareVersions(Self.version(lhs), Self.version(rhs)) == .orderedDescending
+                return Self.compareVersions(rows[lhs].version, rows[rhs].version) == .orderedDescending
             }
         case .name:
             keys.sort {
@@ -109,18 +130,23 @@ struct DeviceBrowserPresentation {
                 return $0 < $1
             }
         case .platform: keys.sort()
+        case .recent:
+            keys.sort {
+                let lhs = grouped[$0]?.first.flatMap { rows[$0].date } ?? .distantPast
+                let rhs = grouped[$1]?.first.flatMap { rows[$0].date } ?? .distantPast
+                return lhs > rhs
+            }
         }
         sections = keys.map { key in
-            let members = (grouped[key] ?? []).sorted {
-                Self.precedes($0, $1, order: sortOrder, activeStates: activeStates, calendar: calendar, now: now)
-            }
+            var members = grouped[key] ?? []
+            if sortOrder != .recent { members.sort { rows[$0].precedes(rows[$1], order: sortOrder) } }
             let title: String = switch sortOrder {
             case .availability: key == "available" ? "Available" : "Unavailable"
             case .fidelity: Self.realityTitle(key)
-            case .platform: members.first.flatMap(Self.platform)?.display ?? "Other"
+            case .platform: members.first.flatMap { rows[$0].platform?.display } ?? "Other"
             case .recent, .name, .operatingSystem: key
             }
-            return Section(id: key, title: title, devices: members)
+            return Section(id: key, title: title, devices: members.map { devices[$0] })
         }
     }
 
@@ -146,11 +172,6 @@ struct DeviceBrowserPresentation {
 
     private static func isBeingProvisioned(_ device: InventoryDevice) -> Bool {
         coreDevice(device)?.visibilityClass == "devicesBeingProvisioned"
-    }
-
-    // DeviceKit files a device being provisioned under the current date.
-    private static func recentDate(_ device: InventoryDevice, now: Date) -> Date? {
-        isBeingProvisioned(device) ? now : device.lastActivityDate
     }
 
     private static func reality(_ device: InventoryDevice) -> String {
@@ -216,42 +237,76 @@ struct DeviceBrowserPresentation {
         }
     }
 
-    private static func precedes(_ lhs: InventoryDevice, _ rhs: InventoryDevice, order: SortOrder,
-                                 activeStates: DeviceActiveStates, calendar: Calendar, now: Date) -> Bool {
-        let names = (reportedName(lhs) ?? "").localizedCaseInsensitiveCompare(reportedName(rhs) ?? "")
-        if order == .name, names != .orderedSame { return names == .orderedAscending }
-        if order == .recent {
-            let a = recentDate(lhs, now: now) ?? .distantPast
-            let b = recentDate(rhs, now: now) ?? .distantPast
-            if a != b { return a > b }
-        }
-        if order == .operatingSystem {
-            switch (coreDevice(lhs)?.osBuildUpdate, coreDevice(rhs)?.osBuildUpdate) {
-            case (.some, nil): return true
-            case (nil, .some): return false
-            case (.some(let a), .some(let b)) where a != b: return a < b
-            default: break
+    // Sort positions into the inventory, computing metadata once per device for this presentation.
+    private static func sortKeys(_ devices: [InventoryDevice], order: SortOrder, activeStates: DeviceActiveStates,
+                                 calendar: Calendar, now: Date) -> [SortKey] {
+        lazy var today = calendar.startOfDay(for: now)
+        return devices.map { device in
+            let provisioning = isBeingProvisioned(device)
+            let date: Date?
+            if order == .recent {
+                // DeviceKit files a device being provisioned under the current date.
+                date = provisioning ? now : device.lastActivityDate
+            } else {
+                date = device.lastConnectionDate.map { calendar.startOfDay(for: $0) } ?? today
             }
+            return SortKey(
+                name: reportedName(device), available: isAvailable(device), active: activeStates.isActive(device) == true,
+                provisioning: provisioning, date: date, reality: reality(device),
+                platform: order == .recent ? nil : platform(device), version: order == .operatingSystem ? version(device) : nil,
+                build: order == .operatingSystem ? coreDevice(device)?.osBuildUpdate : nil, stable: stableKey(device.id))
         }
-        let aAvailable = isAvailable(lhs), bAvailable = isAvailable(rhs)
-        if aAvailable != bAvailable { return aAvailable }
-        // Only DeviceKit's reported Active value promotes a device. One without a value keeps the residual order,
-        // as an inactive device does, so the order stays transitive.
-        let aActive = activeStates.isActive(lhs) == true, bActive = activeStates.isActive(rhs) == true
-        if aActive != bActive { return aActive }
-        if order != .recent {
-            let aProvisioning = isBeingProvisioned(lhs), bProvisioning = isBeingProvisioned(rhs)
-            if aProvisioning != bProvisioning { return aProvisioning }
-            let a = calendar.startOfDay(for: lhs.lastConnectionDate ?? now)
-            let b = calendar.startOfDay(for: rhs.lastConnectionDate ?? now)
-            if a != b { return a > b }
-            let kinds = realityTitle(reality(lhs)).localizedCaseInsensitiveCompare(realityTitle(reality(rhs)))
-            if kinds != .orderedSame { return kinds == .orderedAscending }
-            let aPlatform = platform(lhs)?.raw ?? "", bPlatform = platform(rhs)?.raw ?? ""
-            if aPlatform != bPlatform { return aPlatform < bPlatform }
+    }
+
+    private struct SortKey {
+        let name: String?
+        let available: Bool
+        let active: Bool
+        let provisioning: Bool
+        let date: Date?
+        let reality: String
+        let platform: (raw: String, display: String)?
+        let version: String?
+        let build: CoreDeviceBuildUpdate?
+        let stable: String
+
+        func precedes(_ other: Self, order: SortOrder) -> Bool {
+            func names() -> ComparisonResult {
+                name == other.name ? .orderedSame : (name ?? "").localizedCaseInsensitiveCompare(other.name ?? "")
+            }
+            if order == .name {
+                let comparison = names()
+                if comparison != .orderedSame { return comparison == .orderedAscending }
+            }
+            let aDate = date ?? .distantPast, bDate = other.date ?? .distantPast
+            if order == .recent, aDate != bDate { return aDate > bDate }
+            if order == .operatingSystem {
+                switch (build, other.build) {
+                case (.some, nil): return true
+                case (nil, .some): return false
+                case (.some(let a), .some(let b)) where a != b: return a < b
+                default: break
+                }
+            }
+            if available != other.available { return available }
+            // Only an explicit DeviceKit active state promotes a device.
+            if active != other.active { return active }
+            if order != .recent {
+                if provisioning != other.provisioning { return provisioning }
+                if aDate != bDate { return aDate > bDate }
+                if reality != other.reality {
+                    let kinds = realityTitle(reality).localizedCaseInsensitiveCompare(realityTitle(other.reality))
+                    if kinds != .orderedSame { return kinds == .orderedAscending }
+                }
+                let a = platform?.raw ?? "", b = other.platform?.raw ?? ""
+                if a != b { return a < b }
+            }
+            if order != .name {
+                let comparison = names()
+                if comparison != .orderedSame { return comparison == .orderedAscending }
+            }
+            return stable < other.stable
         }
-        if names != .orderedSame { return names == .orderedAscending }
-        return stableKey(lhs.id) < stableKey(rhs.id)
     }
 
     private static func stableKey(_ identifier: DeviceInventoryID) -> String {
