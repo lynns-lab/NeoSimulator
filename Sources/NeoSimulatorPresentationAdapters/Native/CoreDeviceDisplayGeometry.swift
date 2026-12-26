@@ -996,6 +996,9 @@ package struct NativeCanvasPicture: Equatable {
     package mutating func rested(at extent: CGSize) {
         guard let way else { return }
         if case .from(let start) = way {
+            // An occluded window can keep the old picture even for a small zoom. Measuring that same picture
+            // at the requested zoom would change the natural size and make Fit request another zoom.
+            if extent == start, askedZoom != zoom { return }
             let across = extent.width / start.width, down = extent.height / start.height
             // The parts of the device nearer its viewer grow a little faster than the zoom.
             if abs(across / down - 1) <= 0.02, abs(zoom * across / askedZoom - 1) > 0.05 { return }

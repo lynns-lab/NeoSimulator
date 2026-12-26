@@ -197,6 +197,24 @@ struct NativeDeviceCanvasTests {
         #expect(picture.zoom == 3 && !picture.isMoving)
     }
 
+    @Test func aSmallZoomWaitsForDeviceKitToMoveThePicture() {
+        var picture = NativeCanvasPicture()
+        let extent = CGSize(width: 300, height: 400)
+        picture.ask(for: 0.99, from: extent)
+        // Fit asked for a small change while the window was occluded.
+        picture.rested(at: extent)
+        #expect(picture.isMoving && picture.zoom == 1)
+        let smaller = CGSize(width: 297, height: 396)
+        picture.rested(at: smaller)
+        #expect(!picture.isMoving && picture.zoom == 0.99)
+
+        // Returning to the last drawn zoom needs no movement.
+        picture.ask(for: 1, from: smaller)
+        picture.ask(for: 0.99, from: smaller)
+        picture.rested(at: smaller)
+        #expect(!picture.isMoving && picture.zoom == 0.99)
+    }
+
     @Test func pictureWhoseDeviceFoldsOnTheWayHasArrivedOnceItRests() {
         var picture = NativeCanvasPicture()
         picture.ask(for: 2, from: CGSize(width: 300, height: 400))
