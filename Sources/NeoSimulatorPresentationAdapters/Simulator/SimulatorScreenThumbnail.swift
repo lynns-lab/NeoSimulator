@@ -247,6 +247,10 @@ package final class SimulatorScreenThumbnail: DeviceThumbnailSource {
         onFailure = nil
     }
 
+    static func isDeviceScreen(type: UInt64, isDefault: @autoclosure () throws -> Bool) rethrows -> Bool {
+        try type == 0 || (type == SimulatorDisplayInterface.externalScreenType && isDefault())
+    }
+
     private func refreshScreens() async throws {
         guard let adapter, let device = lease?.device else { return }
         let channel = device.screenChannel
@@ -257,8 +261,8 @@ package final class SimulatorScreenThumbnail: DeviceThumbnailSource {
         for (identifier, value) in values where screens[identifier] == nil {
             let screen = try value.withCopy { $0 as AnyObject }
             let properties = try unsafe runtime.display.screenProperties.unsafeInvoke(on: screen)
-            // Only the device's own panels, not app-resizing or external displays.
-            guard try runtime.display.screenMessages.send("screenType", to: properties, as: UInt64.self) == 0 else { continue }
+            let type = try runtime.display.screenMessages.send("screenType", to: properties, as: UInt64.self)
+            guard try Self.isDeviceScreen(type: type, isDefault: runtime.display.isDefaultScreen(screen)) else { continue }
             let continuation = frames.continuation
             let handler = try SimulatorDisplayInterface.ScreenEventHandler { _, _ in continuation.yield(identifier) }
             let registration = try await runtime.display.registerEvents(

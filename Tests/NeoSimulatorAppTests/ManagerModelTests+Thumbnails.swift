@@ -35,6 +35,15 @@ extension ManagerModelTests {
         }
     }
 
+    @Test func thumbnailsShowTVOutOnlyWhenItIsTheDevicesOwnScreen() {
+        let tvOut = SimulatorDisplayInterface.externalScreenType
+        #expect(SimulatorScreenThumbnail.isDeviceScreen(type: tvOut, isDefault: true))
+        #expect(!SimulatorScreenThumbnail.isDeviceScreen(type: tvOut, isDefault: false))
+        #expect(SimulatorScreenThumbnail.isDeviceScreen(type: 0, isDefault: false))
+        #expect(!SimulatorScreenThumbnail.isDeviceScreen(type: 2, isDefault: true))
+        #expect(!SimulatorScreenThumbnail.isDeviceScreen(type: 4, isDefault: true))
+    }
+
     @Test func aThumbnailKeepsTheActivePanelWhenTheOtherPanelReportsAFrame() {
         typealias Panel = SimulatorScreenThumbnail.PanelSelection
         typealias Display = CoreDeviceDisplayGeometry.DisplayState

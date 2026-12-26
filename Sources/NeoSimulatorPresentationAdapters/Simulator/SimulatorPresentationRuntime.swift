@@ -343,6 +343,10 @@ package struct SimulatorDisplayInterface {
         }
     }
 
+    func isDefaultScreen(_ screen: AnyObject) throws -> Bool {
+        try unsafe isDefault.unsafeInvoke(on: screen) && !isCarPlay.unsafeInvoke(on: screen)
+    }
+
     /// The device's default non-CarPlay screen, or nil while it is not ready. A screen that cannot be read does not hide
     /// a later one; when none is found, the failure says why.
     package func defaultScreen(of device: SimulatorDevice) throws -> (identifier: UInt32, object: AnyObject)? {
@@ -353,8 +357,7 @@ package struct SimulatorDisplayInterface {
             do {
                 let screen = try value.withCopy { $0 as AnyObject }
                 _ = try unsafe self.screen.unsafeInvoke(on: screen)
-                guard try unsafe isDefault.unsafeInvoke(on: screen),
-                      try unsafe !isCarPlay.unsafeInvoke(on: screen) else { continue }
+                guard try isDefaultScreen(screen) else { continue }
                 return (identifier, screen)
             } catch { failure = error }
         }
@@ -375,7 +378,8 @@ package struct SimulatorDisplayInterface {
     }
 
     /// `SimScreenType`'s TVOut, the external display that I/O ▸ External
-    /// Displays configures. 0 is a device's own screen and 2 is CarPlay.
+    /// Displays configures. Apple TV uses TVOut as its default display.
+    /// Type 0 is an integrated panel and 2 is CarPlay.
     package static let externalScreenType: UInt64 = 1
 
     /// Observes connected TVOut screens, including future connections, and reports each to `found` in turn, as does a
