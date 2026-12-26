@@ -208,9 +208,10 @@ extension ManagerModelTests {
         ]
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = try #require(TimeZone(secondsFromGMT: 0))
-        let presentation = DeviceBrowserPresentation(devices: records.map(InventoryDevice.remote), sortOrder: order,
-                                                     calendar: calendar, locale: Locale(identifier: "en_US_POSIX"),
-                                                     now: Date(timeIntervalSinceReferenceDate: 86_400))
+        let devices = records.map(InventoryDevice.remote)
+        let now = Date(timeIntervalSinceReferenceDate: 86_400)
+        let locale = Locale(identifier: "en_US_POSIX")
+        let presentation = DeviceBrowserPresentation(devices: devices, sortOrder: order, calendar: calendar, locale: locale, now: now)
         let expected: [String] = switch order {
         case .availability: ["Available", "Unavailable"]
         case .recent: ["Jan 2, 2001", "Jan 1, 2001", "Other"]
@@ -221,6 +222,9 @@ extension ManagerModelTests {
         }
         #expect(presentation.sections.map(\.title) == expected)
         #expect(Set(presentation.devices.map(\.id)) == Set(records.map { .coreDevice($0.identifier) }))
+        let selected = DeviceBrowserPresentation.orderedDevices(devices, by: order, activeStates: DeviceActiveStates(),
+                                                               calendar: calendar, locale: locale, now: now)
+        #expect(selected.map(\.id) == presentation.devices.map(\.id))
         // The same-day provisioning Bravo precedes Beta except where Name compares names first.
         let names = presentation.devices.map(\.name)
         let bravo = try #require(names.firstIndex(of: "Bravo")), beta = try #require(names.firstIndex(of: "Beta"))
@@ -1049,6 +1053,12 @@ extension ManagerModelTests {
         await model.refresh()
         #expect(sidebar.selection.device == nil)
         #expect(sidebar.selection.devices.map(\.id) == [second.id, first.id])
+        await source.setDevices([second, first])
+        await model.refresh()
+        #expect(model.registry.listedDevices(matching: [first.id, second.id]).map(\.id) == [second.id, first.id])
+        await source.setDevices([second])
+        await model.refresh()
+        #expect(sidebar.selection.device?.id == second.id)
     }
 
     @Test func revealingADeviceUsesTheLatestRowsBeforeTheNextRunLoopTurn() throws {
@@ -1239,6 +1249,7 @@ extension ManagerModelTests {
         let registry = DeviceRegistry(source: source)
         let model = connectScreen(registry, booted: true)
         #expect(registry.devices.isEmpty && model.canInspectSettings && model.sources.isEmpty)
+        #expect(registry.listedDevices(matching: [model.id]).isEmpty)
         let interest = model.keepCurrent(.settings)
         defer { interest.release() }
         let presentation = model.beginPresentation {}
@@ -1249,6 +1260,7 @@ extension ManagerModelTests {
 
         try await registry.refresh()
         #expect(registry.devices.first === model && !model.sources.isEmpty)
+        #expect(registry.listedDevices(matching: [model.id]).first === model)
         await registry.finishReading()
         #expect(model.settings.appearance == .dark)
         #expect(await source.readCount == 1)

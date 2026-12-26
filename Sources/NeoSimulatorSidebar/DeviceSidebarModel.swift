@@ -151,7 +151,7 @@ package final class DeviceSidebarModel {
         private var listedModels: [DeviceModel] {
             let selected = savedIDs
             guard !selected.isEmpty else { return [] }
-            return manager.registry.devices.filter { selected.contains($0.id) }
+            return manager.registry.listedDevices(matching: selected)
         }
 
         /// The selected devices that the inventory still has.
@@ -163,8 +163,8 @@ package final class DeviceSidebarModel {
         package var devices: [InventoryDevice] {
             let selected = listedModels.map(\.inventory)
             guard selected.count > 1 else { return selected }
-            return DeviceBrowserPresentation(devices: selected,
-                                             sortOrder: listing.options.sortOrder, activeStates: manager.activeStates).devices
+            return DeviceBrowserPresentation.orderedDevices(selected, by: listing.options.sortOrder,
+                                                            activeStates: manager.activeStates)
         }
 
         /// The device that the window describes, when one alone is selected.
