@@ -500,11 +500,11 @@ extension SimulatorHostTests {
         return window
     }
 
-    @Test(arguments: ["native", "legacy", "deferred", "rotate-before-retry"])
+    @Test(arguments: ["native", "legacy", "deferred", "rotate-before-retry", "landscape"])
     func aSimulatorKeepsTheFrameOfAMovedPreview(_ mode: String) async throws {
         _ = NSApplication.shared
         let native = mode == "native"
-        let busy = mode == "deferred" || mode == "rotate-before-retry"
+        let busy = mode == "deferred" || mode == "rotate-before-retry" || mode == "landscape"
         let devicectl = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try """
             #!/bin/sh
@@ -531,11 +531,14 @@ extension SimulatorHostTests {
         try await wait { !controller.session.isBusy && (busy || controller.session.orientation == .portrait) }
         #expect(window.frame == frame)
         if busy {
-            display.guestInterfaceAngle = 0
+            if mode == "landscape" {
+                display.naturalSize = NSSize(width: 844, height: 390)
+                display.guestInterfaceAngle = 90
+            } else { display.guestInterfaceAngle = 0 }
             #expect(controller.session.followGuestInterfaceOrientation(enabled: true))
             #expect(window.frame == frame)
         }
-        if mode != "rotate-before-retry" {
+        if mode != "rotate-before-retry" && mode != "landscape" {
             controller.showCompactWindow()
             try await wait { !controller.session.isBusy && controller.session.orientation == .portrait }
             #expect(window.frame == frame)
@@ -553,8 +556,10 @@ extension SimulatorHostTests {
 
         if !native {
             let scale = display.renderScale
-            display.onRotation = { [unowned display] _ in display.naturalSize = NSSize(width: 844, height: 390) }
-            display.guestInterfaceAngle = 90
+            display.onRotation = { [unowned display] angle in
+                display.naturalSize = angle == 90 ? NSSize(width: 844, height: 390) : NSSize(width: 390, height: 844)
+            }
+            display.guestInterfaceAngle = mode == "landscape" ? 0 : 90
             #expect(controller.session.followGuestInterfaceOrientation(enabled: true))
             #expect(display.renderScale == scale)
         }
@@ -568,6 +573,9 @@ extension SimulatorHostTests {
         let visible = try #require(NSScreen.main).visibleFrame
         let center = NSPoint(x: visible.midX, y: visible.midY)
         preferences.setWindowGeometry(center: center, scale: 0.5, forDevice: "test-device", screens: NSScreen.screens.map(\.frame))
+        let cancelled = previewWindow()
+        cancelled.setFrameOrigin(NSPoint(x: 180, y: 160))
+        try makeController(TestDisplay(), preparedWindow: cancelled, preferences: preferences).invalidate()
         let window = previewWindow()
         let controller = try makeController(display, preparedWindow: window, preferences: preferences)
         defer { controller.invalidate() }

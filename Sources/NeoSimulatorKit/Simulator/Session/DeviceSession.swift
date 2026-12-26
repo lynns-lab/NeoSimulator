@@ -319,7 +319,7 @@ package final class DeviceSession {
     @ObservationIgnored package var onDisplayWillChange: (() -> Void)?
     @ObservationIgnored package var onDisplayChange: (() -> Void)?
     /// Lets the presentation owner capture its geometry before applying a rotation synchronously.
-    @ObservationIgnored package var onDisplayRotation: ((_ angle: Double, _ update: () -> Void) -> Void)?
+    @ObservationIgnored package var onDisplayRotation: ((_ angle: Double, _ initial: Bool, _ update: () -> Void) -> Void)?
     @ObservationIgnored package var onAppResizeGeometryChange: (() -> Void)?
     @ObservationIgnored package var onAppResizeError: ((any Error) -> Void)?
     @ObservationIgnored private var resizeTransport: (any AppResizeTransport)?
@@ -1943,7 +1943,7 @@ package final class DeviceSession {
         orientation = reading.physical
         guestAngle = display.guestInterfaceAngle
         let followsGuest = HostPreferences.defaults.bool(forKey: HostPreferences.rotateWindowWhenSignaledByGuest)
-        rotateDisplay(followsGuest ? guestAngle ?? reading.displayAngle : reading.displayAngle)
+        rotateDisplay(followsGuest ? guestAngle ?? reading.displayAngle : reading.displayAngle, initial: true)
     }
 
     /// Applies a changed guest interface orientation in a deterministic order.
@@ -1954,8 +1954,9 @@ package final class DeviceSession {
             return false
         }
         guard canPerformCommands, let angle = display.guestInterfaceAngle, angle != guestAngle else { return false }
+        let initial = orientation == nil && guestAngle == nil
         guestAngle = angle
-        rotateDisplay(angle)
+        rotateDisplay(angle, initial: initial)
         return true
     }
 
@@ -1970,15 +1971,15 @@ package final class DeviceSession {
     private func apply(_ reading: OrientationReading) throws {
         try Task.checkCancellation()
         orientation = reading.physical
-        rotateDisplay(reading.displayAngle)
+        rotateDisplay(reading.displayAngle, initial: false)
     }
 
-    private func rotateDisplay(_ degrees: Double) {
+    private func rotateDisplay(_ degrees: Double, initial: Bool) {
         let update = {
             self.displayAngle = degrees
             self.display.setRotation(degrees: degrees)
         }
-        if let onDisplayRotation { onDisplayRotation(degrees, update) }
+        if let onDisplayRotation { onDisplayRotation(degrees, initial, update) }
         else { update() }
     }
 
