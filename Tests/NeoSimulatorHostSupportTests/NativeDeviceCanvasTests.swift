@@ -334,6 +334,11 @@ struct NativeDeviceCanvasTests {
         }
     }
 
+    /// An ordinary simulator can need the camera before the user opens any DeviceKit canvas.
+    @Test func actionBarBindingsLoadWithoutAnOpenCanvas() async throws {
+        _ = try await NativeActionBarBindings.load()
+    }
+
     /// The window sets `onError` after the screen connects, which pose discovery does not wait for.
     @Test(.timeLimit(.minutes(1)))
     func poseControlsKeepADiscoveryFailureForTheWindowThatConnectsAfterIt() async {

@@ -10,6 +10,11 @@ struct NativeActionBarBindings {
     let readName: NativeSwiftMethod<() -> String>
     let readView: NativeSwiftMethod<() -> NativeSwiftValue>
 
+    @MainActor static func load() async throws -> Self {
+        try await CoreDeviceRuntime.loadDeviceKit()
+        return try await ABIRuntime.shared.prepare { try await Self(runtime: $0) }
+    }
+
     init(runtime: ABIRuntime) async throws {
         let pluginsType = try await runtime.resolve(.swift(.type("DeviceKit.PluginManager")))
         let shared = try await pluginsType.resolve(.swift(.staticGetter("shared", as: (() -> NativeSwiftValue).self)))
