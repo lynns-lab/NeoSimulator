@@ -556,6 +556,9 @@ extension SimulatorHostTests {
 
         if !native {
             let scale = display.renderScale
+            if mode == "rotate-before-retry" {
+                _ = controller.session.followGuestInterfaceOrientation(enabled: false)
+            }
             display.onRotation = { [unowned display] angle in
                 display.naturalSize = angle == 90 ? NSSize(width: 844, height: 390) : NSSize(width: 390, height: 844)
             }
@@ -563,6 +566,41 @@ extension SimulatorHostTests {
             #expect(controller.session.followGuestInterfaceOrientation(enabled: true))
             #expect(display.renderScale == scale)
         }
+    }
+
+    @Test func aGuestNotificationDuringManualRotationPreservesScale() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let devicectl = directory.appendingPathComponent("devicectl")
+        try """
+            #!/bin/sh
+            if [ "$3" = rotate ]; then
+                touch "$0.started"
+                while [ -f "$0.started" ]; do sleep 0.05; done
+            fi
+            printf '{"result":{"deviceOrientation":"landscapeLeft","deviceOrientationNonFlat":"landscapeLeft"}}'
+            """.write(to: devicectl, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: devicectl.path)
+        let display = TestDisplay()
+        let window = previewWindow()
+        window.setFrameOrigin(NSPoint(x: 180, y: 160))
+        let controller = try makeController(display, preparedWindow: window, devicectl: devicectl)
+        defer { controller.invalidate() }
+        controller.session.run({}, failure: { Issue.record($0) })
+        controller.showCompactWindow()
+        try await wait { !controller.session.isBusy }
+        let scale = display.renderScale
+        controller.rotate(left: true)
+        let started = devicectl.appendingPathExtension("started")
+        try await wait { FileManager.default.fileExists(atPath: started.path) }
+        display.naturalSize = NSSize(width: 844, height: 390)
+        display.guestInterfaceAngle = 90
+        #expect(controller.session.followGuestInterfaceOrientation(enabled: true))
+        try FileManager.default.removeItem(at: started)
+        try await wait { !controller.session.isBusy }
+        #expect(controller.session.orientation == .landscapeLeft)
+        #expect(display.renderScale == scale)
     }
 
     @Test func anUntouchedPreviewRestoresTheSavedWindowGeometry() throws {

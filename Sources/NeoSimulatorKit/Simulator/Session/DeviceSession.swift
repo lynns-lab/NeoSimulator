@@ -423,7 +423,10 @@ package final class DeviceSession {
     package private(set) var orientation: DeviceOrientation?
     /// The angle the display is shown at, which a guest-initiated rotation
     /// can set without changing `orientation`.
-    @ObservationIgnored package private(set) var displayAngle: Double = 0
+    package var displayAngle: Double { appliedDisplayAngle ?? 0 }
+    @ObservationIgnored private var appliedDisplayAngle: Double?
+    /// A guest notification can arrive before the command that caused it returns.
+    @ObservationIgnored private var isSettingOrientation = false
     /// The guest's interface orientation angle last observed, so that only its
     /// changes rotate the display. A manual rotation does not change it.
     @ObservationIgnored private var guestAngle: Double?
@@ -1954,21 +1957,23 @@ package final class DeviceSession {
             return false
         }
         guard canPerformCommands, let angle = display.guestInterfaceAngle, angle != guestAngle else { return false }
-        let initial = orientation == nil && guestAngle == nil
         guestAngle = angle
-        rotateDisplay(angle, initial: initial)
+        rotateDisplay(angle, initial: appliedDisplayAngle == nil && !isSettingOrientation)
         return true
     }
 
     package func rotate(left: Bool) async throws {
-        try apply(await tools.rotate(left: left))
+        try await changeOrientation { try await tools.rotate(left: left) }
     }
 
     package func setOrientation(_ orientation: DeviceOrientation) async throws {
-        try apply(await tools.setOrientation(orientation))
+        try await changeOrientation { try await tools.setOrientation(orientation) }
     }
 
-    private func apply(_ reading: OrientationReading) throws {
+    private func changeOrientation(_ change: () async throws -> OrientationReading) async throws {
+        isSettingOrientation = true
+        defer { isSettingOrientation = false }
+        let reading = try await change()
         try Task.checkCancellation()
         orientation = reading.physical
         rotateDisplay(reading.displayAngle, initial: false)
@@ -1976,7 +1981,7 @@ package final class DeviceSession {
 
     private func rotateDisplay(_ degrees: Double, initial: Bool) {
         let update = {
-            self.displayAngle = degrees
+            self.appliedDisplayAngle = degrees
             self.display.setRotation(degrees: degrees)
         }
         if let onDisplayRotation { onDisplayRotation(degrees, initial, update) }
