@@ -57,10 +57,7 @@ package final class DeviceSidebarViewController: NSViewController, NSOutlineView
     private var groupsByID: [String: DeviceGroup] = [:]
     private typealias SortOrder = DeviceBrowserPresentation.SortOrder
 
-    private final class DeviceRow: NSObject {
-        let id: DeviceInventoryID
-        init(id: DeviceInventoryID) { self.id = id }
-    }
+    private typealias DeviceRow = DeviceSidebarModel.Row
 
     private final class DeviceGroup: NSObject {
         let id: String
@@ -155,9 +152,9 @@ package final class DeviceSidebarViewController: NSViewController, NSOutlineView
 
     override package func viewDidLoad() {
         super.viewDidLoad()
-        applyRows()
         observeProgress()
         observeScreens()
+        applyRows()
         statusObservation = withPortableContinuousObservation { [weak self] _ in self?.updateStatus() }
     }
 
@@ -248,23 +245,17 @@ package final class DeviceSidebarViewController: NSViewController, NSOutlineView
     }
 
     private func observeProgress() {
-        displayedProgressIDs = manager.progressingDeviceIDs
-        progressObservation = withPortableContinuousObservation { [weak self, manager] event in
-            _ = manager.progressingDeviceIDs
-            guard event.kind != .initial else { return }
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                let progressIDs = self.manager.progressingDeviceIDs
-                let changed = self.displayedProgressIDs.symmetricDifference(progressIDs)
-                self.displayedProgressIDs = progressIDs
-                for identifier in changed {
-                    if let row = self.rowsByID[identifier] { self.table.reloadItem(row) }
-                }
+        progressObservation = withPortableContinuousObservation { [weak self, manager] _ in
+            guard let self else { return }
+            let progressIDs = manager.progressingDeviceIDs
+            for id in displayedProgressIDs.symmetricDifference(progressIDs) {
+                rowsByID[id]?.showsProgress = progressIDs.contains(id)
             }
+            displayedProgressIDs = progressIDs
         }
     }
 
-    /// Reloads the rows whose screens opened or closed, or every row when artwork comes from another Xcode.
+    /// Only a change of the artwork source needs new row content.
     private func observeScreens() {
         displayedScreenIDs = screens.identifiers
         displayedArtworkXcodeURL = screens.displayXcodeURL
@@ -278,7 +269,9 @@ package final class DeviceSidebarViewController: NSViewController, NSOutlineView
                     for row in self.rows { self.table.reloadItem(row) }
                 } else {
                     for identifier in self.displayedScreenIDs.symmetricDifference(self.screens.identifiers) {
-                        if let row = self.rowsByID[identifier] { self.table.reloadItem(row) }
+                        if let row = self.rowsByID[identifier], let device = self.device(for: row) {
+                            row.isActive = self.shouldRenderAsActive(device)
+                        }
                     }
                 }
                 self.displayedScreenIDs = self.screens.identifiers
@@ -313,7 +306,6 @@ package final class DeviceSidebarViewController: NSViewController, NSOutlineView
         let loaded = rowState != .unloaded
         rowState = .current
         let previousDevices = devicesByID
-        let previousActiveStates = displayedActiveStates
         let previousRoots: [NSObject] = displayedGrouping ? groups : rows
         let previousChildren = Dictionary(uniqueKeysWithValues: groups.map { ($0, $0.rows) })
         let expanded = Set(groups.filter { table.isItemExpanded($0) })
@@ -337,10 +329,8 @@ package final class DeviceSidebarViewController: NSViewController, NSOutlineView
             table.endUpdates()
             for row in rows {
                 guard let device = devicesByID[row.id], previousDevices[row.id] != nil else { continue }
-                if previousDevices[row.id] != device
-                    || previousActiveStates.isActive(device) != displayedActiveStates.isActive(device) {
-                    table.reloadItem(row)
-                }
+                if previousDevices[row.id] != device { table.reloadItem(row) }
+                else { row.isActive = shouldRenderAsActive(device) }
             }
         } else {
             table.reloadData()
@@ -388,6 +378,7 @@ package final class DeviceSidebarViewController: NSViewController, NSOutlineView
         rows = presentation.devices.map { device in
             if let row = rowsByID[device.id] { return row }
             let row = DeviceRow(id: device.id)
+            row.showsProgress = displayedProgressIDs.contains(device.id)
             rowsByID[device.id] = row
             return row
         }
@@ -491,15 +482,9 @@ package final class DeviceSidebarViewController: NSViewController, NSOutlineView
         let cell = outlineView.makeView(withIdentifier: identifier, owner: self) as? SimulatorSidebarCellView
             ?? SimulatorSidebarCellView()
         cell.identifier = identifier
-        cell.setLabels(name: device.name, subtitle: device.kind == .simulator ? "Simulator" : (device.modelName ?? ""))
-        cell.version.stringValue = device.versionTitle
-        cell.setArtwork(artworkCache.artwork(for: device, screens: screens, manager: manager),
-                        isActive: shouldRenderAsActive(device))
+        row.isActive = shouldRenderAsActive(device)
+        cell.configure(with: row, device: device, artwork: artworkCache.artwork(for: device, screens: screens, manager: manager))
         cell.setThumbnail(thumbnails.frame(for: device.id), image: thumbnails.image(for: device.id))
-        let managing = manager.progressingDeviceIDs.contains(device.id)
-        cell.progress.isHidden = !managing
-        if managing { cell.progress.startAnimation(nil) } else { cell.progress.stopAnimation(nil) }
-        cell.setAccessibilityLabel("\(device.name), \(device.operatingSystem ?? device.kindTitle), \(DeviceBrowserPresentation.isAvailable(device) ? "Available" : "Unavailable")")
         return cell
     }
 

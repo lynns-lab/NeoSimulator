@@ -1069,7 +1069,9 @@ extension ManagerModelTests {
         let start = try #require(inspectorViews(content).compactMap { $0 as? NSButton }.first { $0.title == "Start" })
         let outline = try #require(inspectorViews(content).compactMap { $0 as? NSOutlineView }.first)
         func selectedProgressIsHidden() -> Bool? {
-            (outline.view(atColumn: 0, row: outline.selectedRow, makeIfNecessary: true) as? SimulatorSidebarCellView)?.progress.isHidden
+            guard let host = outline.view(atColumn: 0, row: outline.selectedRow, makeIfNecessary: true)?.subviews
+                .compactMap({ $0 as? NSHostingView<SidebarDeviceRow> }).first else { return nil }
+            return !host.rootView.row.showsProgress
         }
         #expect(selectedProgressIsHidden() == true)
         #expect(inspectorViews(window.deviceScreenViewController.view).compactMap { $0 as? NSProgressIndicator }.isEmpty)
