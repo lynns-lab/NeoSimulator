@@ -430,6 +430,7 @@ struct SimulatorHostTests {
     func makeRuntime() async throws -> SimulatorPresentationRuntime { try await loadTestRuntime() }
 
     func makeController(_ display: TestDisplay,
+                                preparedWindow: DeviceWindow? = nil,
                                 family: SimulatorDeviceFamily = .iPhone,
                                 features: Set<String> = Self.defaultFeatures,
                                 framebufferMask: Bool = false,
@@ -474,7 +475,7 @@ struct SimulatorHostTests {
             session: session, displays: testDisplays, preferences: preferences,
             touchPressure: touchPressure ?? TouchPressure(preferences: preferences, forceTouchTrackpad: { false }),
             tvRemote: tvRemote ?? TVRemoteController(target: { nil }),
-            performWindowDrag: performWindowDrag, presentCompactWindow: presentCompactWindow,
+            preparedWindow: preparedWindow, performWindowDrag: performWindowDrag, presentCompactWindow: presentCompactWindow,
             makeKeyboardCaptureTap: { keyboardCaptureTap }, applicationIsActive: applicationIsActive,
             makeExternalDisplayWindow: makeExternalDisplayWindow,
             userInterfacePluginLookUp: userInterfacePluginLookUp,

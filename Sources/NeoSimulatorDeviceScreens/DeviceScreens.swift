@@ -778,6 +778,7 @@ private final class PendingCompactWindowController: NSWindowController, NSToolba
         preparedWindow.contentViewController = previewRoot
         preparedWindow.setContentSize(size)
         preparedWindow.center()
+        preparedWindow.initialPreviewFrame = preparedWindow.frame
     }
 
     required init?(coder: NSCoder) { nil }

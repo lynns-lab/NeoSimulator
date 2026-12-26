@@ -236,7 +236,7 @@ package final class RemoteDeviceWindowController: NSWindowController, NSWindowDe
         toolbar.displayMode = .iconOnly
         toolbar.allowsUserCustomization = true
         window.toolbar = toolbar
-        window.center()
+        if preparedWindow == nil { window.center() }
         inputView.enqueue = { [weak self] operation in self?.enqueueInput(operation) }
         session.onInputCapabilitiesLost = { [weak self] kinds in self?.inputView.invalidateInputs(for: kinds) }
         session.onStateChange = { [weak self] in self?.update() }

@@ -24,8 +24,8 @@ package final class DeviceWindowController: NSWindowController, DevicePresentati
     private var orientationRead = OrientationRead.notStarted
     /// Waits for the guest to start before the orientation is read, holding none of the session's operations.
     private var orientationStartup: Task<Void, Never>?
-    /// Distinguishes a previously presented compact frame from its unplaced initial frame.
-    private var hasPresentedCompactWindow = false
+    private enum CompactPlacement { case initial, keepPreview, presented }
+    private var compactPlacement: CompactPlacement = .initial
     private let cascade: WindowCascade
     private let onClose: (DeviceWindowController, DeviceLifetimeChoice?) -> Void
     /// The choice File ▸ Close Window… made for this close, which takes
@@ -210,6 +210,10 @@ package final class DeviceWindowController: NSWindowController, DevicePresentati
             session.disconnect()
             throw SimulatorError.unavailable("Simulator display has no usable size")
         }
+        if let preparedWindow, let initial = preparedWindow.initialPreviewFrame,
+           preparedWindow.frame != initial || (preparedWindow.tabbedWindows?.count ?? 0) > 1 {
+            compactPlacement = .keepPreview
+        }
         // Initial width determines toolbar style before display scaling.
         let window =
             preparedWindow
@@ -279,9 +283,16 @@ package final class DeviceWindowController: NSWindowController, DevicePresentati
     }
 
     private func showInitialDisplay() {
-        // DeviceKit initially lays out its loading indicator. Preserve the
-        // window's viewport while the device composition becomes available.
-        if display.usesNativeCanvas { resizeDisplay(); return }
+        // Setting contentMinSize does not enlarge a preview that was already smaller.
+        if compactPlacement == .keepPreview, let window, let size = window.contentView?.bounds.size {
+            let minimum = window.contentMinSize
+            if size.width < minimum.width || size.height < minimum.height {
+                window.setContentSize(NSSize(width: max(size.width, minimum.width), height: max(size.height, minimum.height)))
+                moveWindowOntoScreen()
+            }
+        }
+        // DeviceKit also needs the existing viewport while it lays out its loading indicator.
+        if compactPlacement == .keepPreview || display.usesNativeCanvas { resizeDisplay(); return }
         showDisplay(fitting: { self.initialScale })
     }
 
@@ -339,7 +350,7 @@ package final class DeviceWindowController: NSWindowController, DevicePresentati
 
     package override func showWindow(_ sender: Any?) {
         super.showWindow(sender)
-        hasPresentedCompactWindow = true
+        if compactPlacement == .initial { compactPlacement = .presented }
     }
 
     /// Changes only the presentation; the owner retains the session and its operations.
@@ -392,7 +403,12 @@ package final class DeviceWindowController: NSWindowController, DevicePresentati
     /// Presents the same native display in its standalone window.
     package func showCompactWindow() {
         guard !closed else { return }
-        let needsInitialPlacement = !hasPresentedCompactWindow
+        if compactPlacement == .presented, content.superview === compactContainer, let window {
+            presentCompactWindow(window)
+            readInitialOrientation()
+            return
+        }
+        let needsInitialPlacement = compactPlacement == .initial
         releasePresentationFocus()
         content.removeFromSuperview()
         presentationViewController.removeFromParent()
@@ -416,8 +432,8 @@ package final class DeviceWindowController: NSWindowController, DevicePresentati
                 place?(window)
             } else { place = nil }
             presentCompactWindow(window)
-            hasPresentedCompactWindow = true
             if needsInitialPlacement {
+                compactPlacement = .presented
                 placeAtInitialScale(place)
                 initialPlacement = orientationRead == .finished ? nil : (place, window.frame)
             }
@@ -717,7 +733,7 @@ package final class DeviceWindowController: NSWindowController, DevicePresentati
         bezelChanged()
         orientationStartup?.cancel()
         orientationRead = .notStarted
-        initialPlacement = nil
+        finishInitialPlacement()
         fitting.setScale(scale)
         displayGeometryChanged()
         if present { showAndActivate() } else { readInitialOrientation() }
@@ -732,17 +748,29 @@ package final class DeviceWindowController: NSWindowController, DevicePresentati
         readInitialOrientation()
     }
 
+    private func finishInitialPlacement() {
+        initialPlacement = nil
+        finishPreview()
+    }
+
+    private func finishPreview() {
+        if compactPlacement == .keepPreview { compactPlacement = .presented }
+    }
+
     /// Reads orientation once per connection and updates untouched initial placement.
     /// Devices without rotation keep their upright display.
     private func readInitialOrientation() {
         guard session.capabilities.rotates else {
-            initialPlacement = nil
+            finishInitialPlacement()
             return
         }
         // A reading in progress keeps the placement for its result.
         guard orientationRead == .notStarted else { return }
         let session = self.session
-        guard session.canPerformToolOperation else { return }
+        guard session.canPerformToolOperation else {
+            finishPreview()
+            return
+        }
         orientationRead = .pending
         // The guest's own service answers, so the read waits for the guest to start. The wait is no operation of the
         // session's, so the device can still be restarted or shut down while its boot lasts.
@@ -750,7 +778,7 @@ package final class DeviceWindowController: NSWindowController, DevicePresentati
             do { try await session.waitForGuestStartup() } catch {
                 guard let self, self.session === session else { return }
                 self.orientationRead = .finished
-                self.initialPlacement = nil
+                self.finishInitialPlacement()
                 if !(error is CancellationError) { hostLog(error.localizedDescription) }
                 return
             }
@@ -763,6 +791,7 @@ package final class DeviceWindowController: NSWindowController, DevicePresentati
         // Another operation that began during the wait leaves the read to the next activation.
         guard session.canPerformToolOperation else {
             orientationRead = .notStarted
+            finishPreview()
             return
         }
         session.run({ [weak self] in
@@ -770,7 +799,7 @@ package final class DeviceWindowController: NSWindowController, DevicePresentati
             defer {
                 if self.session === session {
                     self.orientationRead = .finished
-                    self.initialPlacement = nil
+                    self.finishInitialPlacement()
                 }
             }
             try await session.readOrientation()
@@ -782,7 +811,7 @@ package final class DeviceWindowController: NSWindowController, DevicePresentati
             }
         }, failure: { [weak self] in
             guard let self, self.session === session else { return }
-            self.initialPlacement = nil
+            self.finishInitialPlacement()
             hostLog($0.localizedDescription)
         })
     }
@@ -1363,7 +1392,7 @@ package final class DeviceWindowController: NSWindowController, DevicePresentati
         guard !closed else { return }
         if isEmbedded { updateEmbeddedScale(); return }
         guard let window else { return }
-        if display.usesNativeCanvas || fitting.fitsWindow {
+        if compactPlacement == .keepPreview || display.usesNativeCanvas || fitting.fitsWindow {
             resizeDisplay()
             place?(window)
             return
@@ -1522,6 +1551,7 @@ package final class DeviceWindowController: NSWindowController, DevicePresentati
             return
         }
         guard let window, let scale = scale(for: mode) else { return }
+        finishPreview()
         let previous = window.frame
         if mode == .fitScreen {
             showDisplay(fitting: { self.scale(for: .fitScreen) })
@@ -1769,7 +1799,7 @@ package final class DeviceWindowController: NSWindowController, DevicePresentati
     }
     /// Saves the primary device's compact geometry per screen arrangement.
     private func saveWindowGeometry() {
-        guard !closed, !isRestarting, !isEmbedded, !session.isResizingApp, hasPresentedCompactWindow,
+        guard !closed, !isRestarting, !isEmbedded, !session.isResizingApp, compactPlacement != .initial,
               let window, content.superview === compactContainer else { return }
         savedScale = WindowScale.usable(display.renderScale)
         preferences.setWindowGeometry(center: NSPoint(x: window.frame.midX, y: window.frame.midY),
@@ -1831,6 +1861,9 @@ private final class SimulatorPresentationViewController: NSViewController {
 /// Allows bezel padding beyond the screen and handles unconsumed bezel drags.
 @MainActor
 package final class DeviceWindow: NSWindow {
+    /// The frame before the user could move, resize or tab the preview while waiting for the connection.
+    package var initialPreviewFrame: NSRect?
+
     /// The top padding of the display's bezel at scale 1; nil without a bezel.
     package var chromeTopPadding: CGFloat?
     /// The display's scale, which the padding scales with.
