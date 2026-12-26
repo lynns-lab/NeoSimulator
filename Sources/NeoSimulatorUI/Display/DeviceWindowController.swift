@@ -24,7 +24,8 @@ package final class DeviceWindowController: NSWindowController, DevicePresentati
     private var orientationRead = OrientationRead.notStarted
     /// Waits for the guest to start before the orientation is read, holding none of the session's operations.
     private var orientationStartup: Task<Void, Never>?
-    /// Distinguishes a previously presented compact frame from its unplaced initial frame.
+    /// A moved or tabbed preview owns its viewport across asynchronous display and control updates.
+    private var preservesPreviewFrame = false
     private var hasPresentedCompactWindow = false
     private let cascade: WindowCascade
     private let onClose: (DeviceWindowController, DeviceLifetimeChoice?) -> Void
@@ -210,6 +211,10 @@ package final class DeviceWindowController: NSWindowController, DevicePresentati
             session.disconnect()
             throw SimulatorError.unavailable("Simulator display has no usable size")
         }
+        if let preparedWindow, let initial = preparedWindow.initialPreviewFrame,
+           preparedWindow.frame != initial || (preparedWindow.tabbedWindows?.count ?? 0) > 1 {
+            preservesPreviewFrame = true
+        }
         // Initial width determines toolbar style before display scaling.
         let window =
             preparedWindow
@@ -279,9 +284,16 @@ package final class DeviceWindowController: NSWindowController, DevicePresentati
     }
 
     private func showInitialDisplay() {
-        // DeviceKit initially lays out its loading indicator. Preserve the
-        // window's viewport while the device composition becomes available.
-        if display.usesNativeCanvas { resizeDisplay(); return }
+        // Setting contentMinSize does not enlarge a preview that was already smaller.
+        if preservesPreviewFrame, let window, let size = window.contentView?.bounds.size {
+            let minimum = window.contentMinSize
+            if size.width < minimum.width || size.height < minimum.height {
+                window.setContentSize(NSSize(width: max(size.width, minimum.width), height: max(size.height, minimum.height)))
+                moveWindowOntoScreen()
+            }
+        }
+        // DeviceKit also needs the existing viewport while it lays out its loading indicator.
+        if preservesPreviewFrame || display.usesNativeCanvas { resizeDisplay(); return }
         showDisplay(fitting: { self.initialScale })
     }
 
@@ -392,7 +404,15 @@ package final class DeviceWindowController: NSWindowController, DevicePresentati
     /// Presents the same native display in its standalone window.
     package func showCompactWindow() {
         guard !closed else { return }
-        let needsInitialPlacement = !hasPresentedCompactWindow
+        if hasPresentedCompactWindow, content.superview === compactContainer, let window {
+            if (window.tabbedWindows?.count ?? 0) > 1 { preservesPreviewFrame = true }
+            presentCompactWindow(window)
+            // Adding a tab can reduce the viewport without a window resize notification.
+            if !content.isSizedToDisplay || display.renderScale > canvasFitScale { resizeDisplay() }
+            readInitialOrientation()
+            return
+        }
+        let needsInitialPlacement = !hasPresentedCompactWindow && !preservesPreviewFrame
         releasePresentationFocus()
         content.removeFromSuperview()
         presentationViewController.removeFromParent()
@@ -490,10 +510,11 @@ package final class DeviceWindowController: NSWindowController, DevicePresentati
         toolbar.setShowsMainWindowAction(onShowInMainWindow != nil)
         toolbar.setUsesCanvasControls(canvasControls != nil)
         display.onPropertiesChange = { [weak self] in self?.displayPropertiesChanged() }
-        session.onDisplayRotation = { [weak self, weak session] angle, update in
+        session.onDisplayRotation = { [weak self, weak session] angle, initial, update in
             guard let self, let session, self.session === session else { update(); return }
-            let previous = self.content.rotationSnapshot
             let rotation = angle - session.displayAngle
+            if rotation != 0, !initial { self.preservesPreviewFrame = false }
+            let previous = self.content.rotationSnapshot
             let untouched = self.initialPlacement.map { self.window?.frame == $0.frame } ?? false
             // AppKit may flush during display layout or magnification. Commit the rotated
             // content and its compensating animation together so the final pose cannot flash first.
@@ -537,8 +558,9 @@ package final class DeviceWindowController: NSWindowController, DevicePresentati
             else if self.display.usesNativeCanvas, !self.isSizingWindow { self.displayGeometryChanged() }
         }
         fitting.onNaturalSizeChange = { [weak self] in
-            guard let self, self.isEmbedded else { return }
-            self.updateEmbeddedScale()
+            guard let self else { return }
+            if self.isEmbedded { self.updateEmbeddedScale() }
+            else if self.preservesPreviewFrame { self.resizeDisplay() }
         }
         content.canvasControls = canvasControls
         presentationViewController.view = content
@@ -587,6 +609,7 @@ package final class DeviceWindowController: NSWindowController, DevicePresentati
 
     private func appDisplayChanged() {
         guard !closed else { return }
+        preservesPreviewFrame = false
         let restoreInputFocus = (presentationWindow?.firstResponder as? NSView)?.isDescendant(of: content.display) == true
         content.setDisplay(display.view, usesNativeCanvas: display.usesNativeCanvas)
         content.scrollsDisplay = session.isResizingApp
@@ -718,6 +741,7 @@ package final class DeviceWindowController: NSWindowController, DevicePresentati
         orientationStartup?.cancel()
         orientationRead = .notStarted
         initialPlacement = nil
+        preservesPreviewFrame = false
         fitting.setScale(scale)
         displayGeometryChanged()
         if present { showAndActivate() } else { readInitialOrientation() }
@@ -887,6 +911,7 @@ package final class DeviceWindowController: NSWindowController, DevicePresentati
 
     /// Changes the bezel while preserving display scale.
     package func setDeviceBezelVisible(_ visible: Bool) {
+        if !isEmbedded, !display.usesNativeCanvas, !isFullScreen { preservesPreviewFrame = false }
         display.setChromeVisible(visible)
         bezelChanged()
         if isEmbedded { updateEmbeddedScale() }
@@ -1363,7 +1388,7 @@ package final class DeviceWindowController: NSWindowController, DevicePresentati
         guard !closed else { return }
         if isEmbedded { updateEmbeddedScale(); return }
         guard let window else { return }
-        if display.usesNativeCanvas || fitting.fitsWindow {
+        if preservesPreviewFrame || display.usesNativeCanvas || fitting.fitsWindow {
             resizeDisplay()
             place?(window)
             return
@@ -1522,6 +1547,7 @@ package final class DeviceWindowController: NSWindowController, DevicePresentati
             return
         }
         guard let window, let scale = scale(for: mode) else { return }
+        preservesPreviewFrame = false
         let previous = window.frame
         if mode == .fitScreen {
             showDisplay(fitting: { self.scale(for: .fitScreen) })
@@ -1590,8 +1616,12 @@ package final class DeviceWindowController: NSWindowController, DevicePresentati
         if let visible = window.screen?.visibleFrame, visible.maxY < frame.maxY {
             frame.origin.y = visible.maxY - frame.height
         }
+        applyFrame(frame)
+    }
+
+    private func applyFrame(_ frame: NSRect) {
         isSizingWindow = true
-        window.setFrame(frame, display: true)
+        window?.setFrame(frame, display: true)
         isSizingWindow = false
     }
 
@@ -1720,12 +1750,17 @@ package final class DeviceWindowController: NSWindowController, DevicePresentati
         updateHeaderShape()
         bezelChanged()
         guard let geometry else { return }
-        if session.isResizingApp {
-            displays.full(for: session.primaryDisplay).setRenderScale(geometry.scale)
+        if preservesPreviewFrame && !session.isResizingApp {
+            // Restore on the original screen before constraining the frame to a visible area.
+            applyFrame(geometry.frame)
             resizeDisplay()
+        } else {
+            if session.isResizingApp {
+                displays.full(for: session.primaryDisplay).setRenderScale(geometry.scale)
+                resizeDisplay()
+            } else { showDisplay(at: geometry.scale) }
+            window?.setFrameOrigin(geometry.frame.origin)
         }
-        else { showDisplay(at: geometry.scale) }
-        window?.setFrameOrigin(geometry.origin)
         // The screen the window was on may be gone, and the screen changes
         // that happened meanwhile did not move it.
         moveWindowOntoScreen()
@@ -1831,6 +1866,9 @@ private final class SimulatorPresentationViewController: NSViewController {
 /// Allows bezel padding beyond the screen and handles unconsumed bezel drags.
 @MainActor
 package final class DeviceWindow: NSWindow {
+    /// The frame before the user could move, resize or tab the preview while waiting for the connection.
+    package var initialPreviewFrame: NSRect?
+
     /// The top padding of the display's bezel at scale 1; nil without a bezel.
     package var chromeTopPadding: CGFloat?
     /// The display's scale, which the padding scales with.

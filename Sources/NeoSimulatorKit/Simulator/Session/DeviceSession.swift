@@ -319,7 +319,7 @@ package final class DeviceSession {
     @ObservationIgnored package var onDisplayWillChange: (() -> Void)?
     @ObservationIgnored package var onDisplayChange: (() -> Void)?
     /// Lets the presentation owner capture its geometry before applying a rotation synchronously.
-    @ObservationIgnored package var onDisplayRotation: ((_ angle: Double, _ update: () -> Void) -> Void)?
+    @ObservationIgnored package var onDisplayRotation: ((_ angle: Double, _ initial: Bool, _ update: () -> Void) -> Void)?
     @ObservationIgnored package var onAppResizeGeometryChange: (() -> Void)?
     @ObservationIgnored package var onAppResizeError: ((any Error) -> Void)?
     @ObservationIgnored private var resizeTransport: (any AppResizeTransport)?
@@ -423,7 +423,10 @@ package final class DeviceSession {
     package private(set) var orientation: DeviceOrientation?
     /// The angle the display is shown at, which a guest-initiated rotation
     /// can set without changing `orientation`.
-    @ObservationIgnored package private(set) var displayAngle: Double = 0
+    package var displayAngle: Double { appliedDisplayAngle ?? 0 }
+    @ObservationIgnored private var appliedDisplayAngle: Double?
+    /// A guest notification can arrive before the command that caused it returns.
+    @ObservationIgnored private var isSettingOrientation = false
     /// The guest's interface orientation angle last observed, so that only its
     /// changes rotate the display. A manual rotation does not change it.
     @ObservationIgnored private var guestAngle: Double?
@@ -1943,7 +1946,7 @@ package final class DeviceSession {
         orientation = reading.physical
         guestAngle = display.guestInterfaceAngle
         let followsGuest = HostPreferences.defaults.bool(forKey: HostPreferences.rotateWindowWhenSignaledByGuest)
-        rotateDisplay(followsGuest ? guestAngle ?? reading.displayAngle : reading.displayAngle)
+        rotateDisplay(followsGuest ? guestAngle ?? reading.displayAngle : reading.displayAngle, initial: true)
     }
 
     /// Applies a changed guest interface orientation in a deterministic order.
@@ -1955,30 +1958,33 @@ package final class DeviceSession {
         }
         guard canPerformCommands, let angle = display.guestInterfaceAngle, angle != guestAngle else { return false }
         guestAngle = angle
-        rotateDisplay(angle)
+        rotateDisplay(angle, initial: appliedDisplayAngle == nil && !isSettingOrientation)
         return true
     }
 
     package func rotate(left: Bool) async throws {
-        try apply(await tools.rotate(left: left))
+        try await changeOrientation { try await tools.rotate(left: left) }
     }
 
     package func setOrientation(_ orientation: DeviceOrientation) async throws {
-        try apply(await tools.setOrientation(orientation))
+        try await changeOrientation { try await tools.setOrientation(orientation) }
     }
 
-    private func apply(_ reading: OrientationReading) throws {
+    private func changeOrientation(_ change: () async throws -> OrientationReading) async throws {
+        isSettingOrientation = true
+        defer { isSettingOrientation = false }
+        let reading = try await change()
         try Task.checkCancellation()
         orientation = reading.physical
-        rotateDisplay(reading.displayAngle)
+        rotateDisplay(reading.displayAngle, initial: false)
     }
 
-    private func rotateDisplay(_ degrees: Double) {
+    private func rotateDisplay(_ degrees: Double, initial: Bool) {
         let update = {
-            self.displayAngle = degrees
+            self.appliedDisplayAngle = degrees
             self.display.setRotation(degrees: degrees)
         }
-        if let onDisplayRotation { onDisplayRotation(degrees, update) }
+        if let onDisplayRotation { onDisplayRotation(degrees, initial, update) }
         else { update() }
     }
 

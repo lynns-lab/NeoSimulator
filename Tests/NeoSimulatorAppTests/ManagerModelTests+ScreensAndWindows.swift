@@ -946,6 +946,7 @@ extension ManagerModelTests {
         let open = try #require(menu.items.first { $0.title == command })
         #expect(NSApp.sendAction(try #require(open.action), to: open.target, from: open))
         let preparedWindow = try #require(app.screens.compactWindow(for: identifier))
+        preparedWindow.setFrameOrigin(NSPoint(x: 100, y: 140))
         let preparedFrame = preparedWindow.frame
         #expect(preparedWindow.isVisible)
         try await wait {

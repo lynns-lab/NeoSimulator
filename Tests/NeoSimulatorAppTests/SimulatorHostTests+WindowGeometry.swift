@@ -491,6 +491,175 @@ extension SimulatorHostTests {
         #expect(magnifications.allSatisfy { $0 == scroll.magnification })
     }
 
+    private func previewWindow() -> DeviceWindow {
+        let window = DeviceWindow(contentRect: NSRect(x: 100, y: 140, width: 610, height: 510),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+            backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.initialPreviewFrame = window.frame
+        return window
+    }
+
+    @Test(arguments: ["native", "legacy", "deferred", "rotate-before-retry", "landscape"])
+    func aSimulatorKeepsTheFrameOfAMovedPreview(_ mode: String) async throws {
+        _ = NSApplication.shared
+        let native = mode == "native"
+        let busy = mode == "deferred" || mode == "rotate-before-retry" || mode == "landscape"
+        let devicectl = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try """
+            #!/bin/sh
+            printf '{"result":{"deviceOrientation":"portrait","deviceOrientationNonFlat":"portrait"}}'
+            """.write(to: devicectl, atomically: true, encoding: .utf8)
+        defer { try? FileManager.default.removeItem(at: devicectl) }
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: devicectl.path)
+        let display = TestDisplay()
+        display.usesNativeCanvas = native
+        let window = previewWindow()
+        window.orderFront(nil)
+        defer { window.close() }
+        window.setFrameOrigin(NSPoint(x: 180, y: 160))
+        let frame = window.frame
+        let controller = try makeController(display, preparedWindow: window, devicectl: devicectl)
+        defer { controller.invalidate() }
+        let controls = DeviceCanvasControls()
+        controller.canvasControls = controls
+        controls.update(supports: { _ in true }, isEnabled: { _ in true }, recordingTitle: "Record Screen")
+        if busy { controller.session.run({}, failure: { Issue.record($0) }) }
+        controller.showCompactWindow()
+        #expect(controller.window === window)
+        #expect(window.frame == frame)
+        try await wait { !controller.session.isBusy && (busy || controller.session.orientation == .portrait) }
+        #expect(window.frame == frame)
+        if busy {
+            display.guestInterfaceAngle = mode == "landscape" ? 90 : 0
+            #expect(controller.session.followGuestInterfaceOrientation(enabled: true))
+            if mode == "landscape" {
+                display.takeScreenSize(NSSize(width: 844, height: 390))
+                let content = try #require(controller.presentationViewController.view as? any DisplayContentView)
+                #expect(WindowScale.matches(display.renderScale, display.scale(for: content.availableDisplaySize)))
+            }
+            #expect(window.frame == frame)
+        }
+        if mode != "rotate-before-retry" && mode != "landscape" {
+            controller.showCompactWindow()
+            try await wait { !controller.session.isBusy && controller.session.orientation == .portrait }
+            #expect(window.frame == frame)
+            if mode == "legacy" {
+                display.guestInterfaceAngle = 0
+                _ = controller.session.followGuestInterfaceOrientation(enabled: true)
+                #expect(window.frame == frame)
+            }
+            let width = controls.fittingSize.width
+            controls.update(supports: { _ in true }, isEnabled: { _ in true }, recordingTitle: "Stop Recording",
+                            recordingStartDate: Date.now.addingTimeInterval(-10))
+            #expect(controls.fittingSize.width > width)
+            #expect(window.frame == frame)
+            controller.windowWillEnterFullScreen(Notification(name: NSWindow.willEnterFullScreenNotification, object: window))
+            window.setFrame(frame.insetBy(dx: -40, dy: -40), display: true)
+            controller.windowDidExitFullScreen(Notification(name: NSWindow.didExitFullScreenNotification, object: window))
+            #expect(window.frame == frame)
+        }
+
+        if !native {
+            let scale = display.renderScale
+            if mode == "rotate-before-retry" {
+                _ = controller.session.followGuestInterfaceOrientation(enabled: false)
+            }
+            display.onRotation = { [unowned display] angle in
+                display.naturalSize = angle == 90 ? NSSize(width: 844, height: 390) : NSSize(width: 390, height: 844)
+            }
+            display.guestInterfaceAngle = mode == "landscape" ? 0 : 90
+            #expect(controller.session.followGuestInterfaceOrientation(enabled: true))
+            #expect(display.renderScale == scale)
+        }
+    }
+
+    @Test func aGuestNotificationDuringManualRotationPreservesScale() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let devicectl = directory.appendingPathComponent("devicectl")
+        try """
+            #!/bin/sh
+            if [ "$3" = rotate ]; then
+                touch "$0.started"
+                while [ -f "$0.started" ]; do sleep 0.05; done
+            fi
+            printf '{"result":{"deviceOrientation":"landscapeLeft","deviceOrientationNonFlat":"landscapeLeft"}}'
+            """.write(to: devicectl, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: devicectl.path)
+        let display = TestDisplay()
+        let window = previewWindow()
+        window.setFrameOrigin(NSPoint(x: 180, y: 160))
+        let controller = try makeController(display, preparedWindow: window, devicectl: devicectl)
+        defer { controller.invalidate() }
+        controller.session.run({}, failure: { Issue.record($0) })
+        controller.showCompactWindow()
+        try await wait { !controller.session.isBusy }
+        let scale = display.renderScale
+        controller.rotate(left: true)
+        let started = devicectl.appendingPathExtension("started")
+        try await wait { FileManager.default.fileExists(atPath: started.path) }
+        display.naturalSize = NSSize(width: 844, height: 390)
+        display.guestInterfaceAngle = 90
+        #expect(controller.session.followGuestInterfaceOrientation(enabled: true))
+        try FileManager.default.removeItem(at: started)
+        try await wait { !controller.session.isBusy }
+        #expect(controller.session.orientation == .landscapeLeft)
+        #expect(display.renderScale == scale)
+    }
+
+    @Test func aConnectedSimulatorFitsUnderTheTabBar() throws {
+        _ = NSApplication.shared
+        let display = TestDisplay()
+        display.naturalSize = NSSize(width: 320, height: 500)
+        display.bezel = NSSize(width: 20, height: 20)
+        let controller = try makeController(display, features: [])
+        defer { controller.invalidate() }
+        let controls = DeviceCanvasControls()
+        controller.canvasControls = controls
+        controls.update(supports: { _ in true }, isEnabled: { _ in true }, recordingTitle: "Record Screen")
+        controller.showCompactWindow()
+        let window = try #require(controller.window)
+        let anchor = previewWindow()
+        defer { anchor.close() }
+        anchor.setFrame(window.frame, display: true)
+        anchor.orderFront(nil)
+        anchor.addTabbedWindow(window, ordered: .above)
+        window.makeKeyAndOrderFront(nil)
+        let frame = window.frame
+        controller.showCompactWindow()
+        let content = try #require(controller.presentationViewController.view as? any DisplayContentView)
+        #expect(display.size(for: display.renderScale).height <= content.availableDisplaySize.height + 1)
+        #expect(window.frame == frame)
+        controls.update(supports: { _ in true }, isEnabled: { _ in true }, recordingTitle: "Stop Recording",
+                        recordingStartDate: Date.now.addingTimeInterval(-10))
+        #expect(window.frame == frame)
+        let scale = display.renderScale
+        controller.setDeviceBezelVisible(false)
+        controller.setDeviceBezelVisible(true)
+        #expect(display.renderScale == scale)
+    }
+
+    @Test func anUntouchedPreviewRestoresTheSavedWindowGeometry() throws {
+        _ = NSApplication.shared
+        let display = TestDisplay()
+        display.naturalSize = NSSize(width: 800, height: 640)
+        let preferences = MemoryPreferences()
+        let visible = try #require(NSScreen.main).visibleFrame
+        let center = NSPoint(x: visible.midX, y: visible.midY)
+        preferences.setWindowGeometry(center: center, scale: 0.5, forDevice: "test-device", screens: NSScreen.screens.map(\.frame))
+        let cancelled = previewWindow()
+        cancelled.setFrameOrigin(NSPoint(x: 180, y: 160))
+        try makeController(TestDisplay(), preparedWindow: cancelled, preferences: preferences).invalidate()
+        let window = previewWindow()
+        let controller = try makeController(display, preparedWindow: window, preferences: preferences)
+        defer { controller.invalidate() }
+        controller.showCompactWindow()
+        #expect(display.renderScale == 0.5)
+        #expect(abs(window.frame.midX - center.x) < 1 && abs(window.frame.midY - center.y) < 1)
+    }
+
     @Test func nativeCanvasKeepsTheCompactWindowResizableWithDeviceBezels() throws {
         let display = TestDisplay()
         display.usesNativeCanvas = true
@@ -1588,6 +1757,23 @@ extension SimulatorHostTests {
         let center = NSPoint(x: visible.midX, y: visible.midY)
         let screens = NSScreen.screens.map(\.frame)
         var cascade = NSPoint.zero
+        let preview = previewWindow()
+        preview.orderFront(nil)
+        preview.setContentSize(NSSize(width: 240, height: 120))
+        preview.setFrameOrigin(NSPoint(x: visible.maxX - preview.frame.width, y: visible.minY))
+        let previewDisplay = TestDisplay()
+        previewDisplay.naturalSize = portrait
+        previewDisplay.onRotation = { [unowned previewDisplay] _ in previewDisplay.naturalSize = landscape }
+        let connected = try makeController(previewDisplay, preparedWindow: preview, devicectl: devicectl)
+        defer { connected.invalidate() }
+        connected.showCompactWindow()
+        let size = try #require(preview.contentView?.bounds.size)
+        #expect(size.width >= preview.contentMinSize.width && size.height >= preview.contentMinSize.height)
+        #expect(visible.contains(preview.frame))
+        connected.setScale(.pointAccurate)
+        try await readOrientation(connected)
+        #expect(previewDisplay.renderScale == 1)
+
         // Read orientation after showing, then restore the saved center in that shape.
         preferences.setWindowGeometry(center: center, scale: nil, forDevice: "A", screens: screens)
         let (reopened, display) = try open("A")

@@ -100,7 +100,7 @@ package final class DeviceScreens {
         if let window = compactWindow(for: device.id) {
             window.makeKeyAndOrderFront(nil)
         } else {
-            pendingCompactWindow(for: device).preparedWindow.makeKeyAndOrderFront(nil)
+            pendingCompactWindow(for: device).present()
         }
     }
 
@@ -505,7 +505,7 @@ package final class DeviceScreens {
             }
         let pending = pendingCompactWindow(for: device)
         pending.showLoading()
-        pending.preparedWindow.makeKeyAndOrderFront(nil)
+        pending.present()
         let task: Task<Void, any Error>
         if let opening = compactOpenings[identifier], opening.pending === pending {
             task = opening.task
@@ -784,6 +784,12 @@ private final class PendingCompactWindowController: NSWindowController, NSToolba
 
     isolated deinit {
         if let closeObservation { NotificationCenter.default.removeObserver(closeObservation) }
+    }
+
+    func present() {
+        preparedWindow.makeKeyAndOrderFront(nil)
+        // AppKit may constrain the frame to the screen when it first orders the window.
+        if preparedWindow.initialPreviewFrame == nil { preparedWindow.initialPreviewFrame = preparedWindow.frame }
     }
 
     func takeWindow() -> DeviceWindow {
