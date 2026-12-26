@@ -92,22 +92,29 @@ package final class DeviceSidebarModel {
             .flatMap { try? PropertyListDecoder().decode(Set<DeviceInventoryID>.self, from: $0) } ?? []
     }
 
+    private var selectedModels: [DeviceModel] {
+        let selected = savedSelection
+        guard !selected.isEmpty else { return [] }
+        return manager.registry.devices.filter { selected.contains($0.id) }
+    }
+
     /// The selected devices that the inventory still has.
     package var selectedIdentifiers: Set<DeviceInventoryID> {
-        savedSelection.intersection(manager.inventory.map(\.id))
+        Set(selectedModels.map(\.id))
     }
 
     /// The selected devices in the sidebar's order.
     package var selectedDevices: [InventoryDevice] {
-        let selected = selectedIdentifiers
-        return DeviceBrowserPresentation(devices: manager.inventory.filter { selected.contains($0.id) },
+        let selected = selectedModels.map(\.inventory)
+        guard selected.count > 1 else { return selected }
+        return DeviceBrowserPresentation(devices: selected,
                                          sortOrder: options.sortOrder, activeStates: manager.activeStates).devices
     }
 
     /// The device that the window describes, when one alone is selected.
     package var selectedDevice: InventoryDevice? {
-        let devices = selectedDevices
-        return devices.count == 1 ? devices.first : nil
+        let models = selectedModels
+        return models.count == 1 ? models.first?.inventory : nil
     }
 
     var isFiltering: Bool { kindFilter != .all || availabilityFilter != .all || familyFilter != nil }
@@ -139,12 +146,6 @@ package final class DeviceSidebarModel {
 
     func setCollapsed(_ collapsed: Bool, group: String) {
         if collapsed { collapsedGroups.insert(group) } else { collapsedGroups.remove(group) }
-    }
-
-    /// Opens the screen of the one device given, or stops opening it.
-    package func open(_ devices: [InventoryDevice]) {
-        guard devices.count == 1, let device = devices.first else { return }
-        manager.toggleScreen(for: device)
     }
 
     func retryInventory() {

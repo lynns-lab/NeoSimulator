@@ -998,6 +998,31 @@ extension ManagerModelTests {
         try await app.screens.stopAll()
     }
 
+    @Test func sidebarSelectionFollowsListedDevicesEvenWhenFiltered() async throws {
+        let domain = "NeoSimulator.SidebarFixture.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: domain))
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let first = simulator(name: "Zulu", state: .shutDown)
+        let second = simulator(deviceSet: "/tmp/OtherDeviceSet", name: "Alpha", state: .shutDown)
+        let source = ManagerModelSource(devices: [first])
+        let model = SimulatorManagerModel(source: source)
+        model.registry.stopReading()
+        await model.refresh()
+        let sidebar = DeviceSidebarModel(manager: model, defaults: defaults)
+        sidebar.options.sortOrder = .name
+        sidebar.query = "Alpha"
+        sidebar.select([first.id, second.id])
+        #expect(sidebar.filteredDevices.isEmpty)
+        #expect(sidebar.selectedIdentifiers == [first.id])
+        #expect(sidebar.selectedDevice?.id == first.id)
+        #expect(sidebar.selectedDevices.map(\.id) == [first.id])
+
+        await source.setDevices([first, second])
+        await model.refresh()
+        #expect(sidebar.selectedDevice == nil)
+        #expect(sidebar.selectedDevices.map(\.id) == [second.id, first.id])
+    }
+
     @Test func browserRestoresPanesAndSelectionWhenInventoryArrives() async throws {
         let domain = "NeoSimulator.BrowserRestoration.\(UUID().uuidString)"
         let defaults = try #require(UserDefaults(suiteName: domain))
