@@ -33,7 +33,7 @@ package struct NativeScreenshotControls {
         async throws -> Self?
     {
         let runtime = ABIRuntime.shared
-        let bindings = try await runtime.prepare { try await NativeActionBarBindings(runtime: $0) }
+        let bindings = try await NativeActionBarBindings.load()
         let plugins = try unsafe bindings.shared.unsafeInvoke()
         // The manager starts loading its plugins on first access. The first list can still be empty.
         @MainActor struct Item<Value> { let value: Value }

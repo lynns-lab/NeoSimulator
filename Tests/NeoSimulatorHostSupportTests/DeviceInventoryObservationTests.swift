@@ -202,7 +202,6 @@ import Testing
     @Test func limitedValuesFollowTheRequestedDevicesAndStopEndsTheirUpdates() async throws {
         let canvasID = UUID(), otherID = UUID()
         let source = TestActiveStateSource(values: [canvasID: true, otherID: true])
-        source.requested = [canvasID]
         let observation = DeviceActiveStateObservation(source: source, limitedTo: { source.requested })
         var reports: [DeviceActiveStates] = []
         var reported: CheckedContinuation<Void, Never>?
@@ -214,6 +213,12 @@ import Testing
         await withCheckedContinuation { continuation in
             reported = continuation
             observation.start()
+        }
+        #expect(reports.last == DeviceActiveStates())
+        #expect(source.preparations == 0 && source.reads == 0)
+        await withCheckedContinuation { continuation in
+            reported = continuation
+            source.requested = [canvasID]
         }
         // DeviceKit has a value for the other device, but it was not requested.
         #expect(reports.last == DeviceActiveStates([canvasID: true]))
@@ -227,10 +232,34 @@ import Testing
             source.values[canvasID] = false
         }
         #expect(reports.last == DeviceActiveStates([canvasID: false, otherID: true]))
+        let reads = source.reads
+        await withCheckedContinuation { continuation in
+            reported = continuation
+            source.requested = []
+        }
+        #expect(reports.last == DeviceActiveStates() && source.reads == reads)
+        await withCheckedContinuation { continuation in
+            reported = continuation
+            source.requested = [otherID]
+        }
+        #expect(reports.last == DeviceActiveStates([otherID: true]) && source.preparations == 1)
         await observation.stop()
         source.requested = [canvasID]
         await Task { @MainActor in }.value
-        #expect(reports.count == 3)
+        #expect(reports.count == 6)
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func stoppingBeforeTheFirstCanvasLeavesDeviceKitIdle() async {
+        let source = TestActiveStateSource()
+        let observation = DeviceActiveStateObservation(source: source, limitedTo: { source.requested })
+        let (reports, changes) = AsyncStream.makeStream(of: DeviceActiveStates.self)
+        observation.onChange = { changes.yield($0) }
+        observation.start()
+        var iterator = reports.makeAsyncIterator()
+        #expect(await iterator.next() == DeviceActiveStates())
+        await observation.stop()
+        #expect(source.preparations == 0)
     }
 
     /// Resolution reads no DeviceKit singleton, so no device observation or coordinator starts.
@@ -259,6 +288,8 @@ private final class TestActiveStateSource: DeviceActiveStateSource {
     var values: [UUID: Bool]
     /// The devices that a limited observation requests, standing in for the app's screens.
     var requested: Set<UUID> = []
+    @ObservationIgnored private(set) var preparations = 0
+    @ObservationIgnored private(set) var reads = 0
     @ObservationIgnored private let preparationError: (any Error)?
 
     init(values: [UUID: Bool] = [:], preparationError: (any Error)? = nil) {
@@ -267,10 +298,12 @@ private final class TestActiveStateSource: DeviceActiveStateSource {
     }
 
     func prepare() async throws {
+        preparations += 1
         if let preparationError { throw preparationError }
     }
 
     func read(_ identifiers: Set<UUID>?) throws -> [UUID: Bool] {
+        reads += 1
         guard let identifiers else { return values }
         return values.filter { identifiers.contains($0.key) }
     }

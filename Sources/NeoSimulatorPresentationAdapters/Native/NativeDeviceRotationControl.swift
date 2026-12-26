@@ -71,8 +71,7 @@ package final class NativeDevicePoseControls {
     }
 
     private func connect(deviceIdentifier: UUID) async throws {
-        let runtime = ABIRuntime.shared
-        let bindings = try await runtime.prepare { try await NativeActionBarBindings(runtime: $0) }
+        let bindings = try await NativeActionBarBindings.load()
         let plugins = try unsafe bindings.shared.unsafeInvoke()
         guard !stopped else { return }
         try await discover(
