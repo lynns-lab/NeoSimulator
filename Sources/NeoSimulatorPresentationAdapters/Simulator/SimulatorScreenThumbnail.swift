@@ -101,7 +101,7 @@ package final class SimulatorScreenThumbnail: DeviceThumbnailSource {
     private struct Screen {
         let object: AnyObject
         let registration: NativeSwiftValue
-        let chrome: DeviceThumbnailChromeRenderer?
+        let chrome: DeviceThumbnailChromeRenderer.Draw?
     }
 
     enum PanelSelection: Equatable {
@@ -132,6 +132,7 @@ package final class SimulatorScreenThumbnail: DeviceThumbnailSource {
     private let runtime: SimulatorPresentationRuntime
     private var lease: SimulatorDeviceLease?
     private let bindings: Bindings
+    private let chromeRenderer: DeviceThumbnailChromeRenderer
     private var adapter: AnyObject?
     private var panelChanges: Task<Void, Never>?
     private var selection = PanelSelection.simulatorKit
@@ -150,7 +151,8 @@ package final class SimulatorScreenThumbnail: DeviceThumbnailSource {
     /// it reports a frame or a disconnection, and on the main thread a `SimDisplayView` waits for that screen's queue.
     private static let reports = DispatchQueue(label: "dev.lynnswap.NeoSimulator.thumbnail-reports")
 
-    package static func connect(device: SimulatorHostDevice, onFrame: @escaping (DeviceThumbnailFrame?) -> Void,
+    package static func connect(device: SimulatorHostDevice, chromeRenderer: DeviceThumbnailChromeRenderer,
+                                onFrame: @escaping (DeviceThumbnailFrame?) -> Void,
                                 onFailure: @escaping (any Error) -> Void) async throws -> any DeviceThumbnailSource {
         let xcodeURL: URL
         if let owner = device.ownerXcodeURL ?? device.catalogXcodeURL { xcodeURL = owner }
@@ -168,7 +170,7 @@ package final class SimulatorScreenThumbnail: DeviceThumbnailSource {
         let bindings = try await Bindings()
         try Task.checkCancellation()
         let thumbnail = SimulatorScreenThumbnail(runtime: runtime, lease: lease, adapter: adapter, bindings: bindings,
-                                                 onFrame: onFrame, onFailure: onFailure)
+                                                 chromeRenderer: chromeRenderer, onFrame: onFrame, onFailure: onFailure)
         try await thumbnail.start()
         return thumbnail
     }
@@ -185,12 +187,14 @@ package final class SimulatorScreenThumbnail: DeviceThumbnailSource {
     }
 
     private init(runtime: SimulatorPresentationRuntime, lease: SimulatorDeviceLease, adapter: AnyObject, bindings: Bindings,
+                 chromeRenderer: DeviceThumbnailChromeRenderer,
                  onFrame: @escaping (DeviceThumbnailFrame?) -> Void, onFailure: @escaping (any Error) -> Void) {
         self.runtime = runtime
         self.lease = lease
         screenCornerRadius = lease.device.screenCornerRadius
         self.adapter = adapter
         self.bindings = bindings
+        self.chromeRenderer = chromeRenderer
         self.onFrame = onFrame
         self.onFailure = onFailure
     }
@@ -271,11 +275,11 @@ package final class SimulatorScreenThumbnail: DeviceThumbnailSource {
             guard self.adapter != nil else { return }
             let messages = runtime.display.screenMessages
             let chromeID = try messages.send("chromeIdentifier", to: properties, as: String?.self) ?? device.chromeIdentifier
-            let chrome: DeviceThumbnailChromeRenderer?
+            let chrome: DeviceThumbnailChromeRenderer.Draw?
             if let chromeID {
                 let mask = try messages.send("maskPDF", to: properties, as: NSURL?.self) as URL?
                 let deviceMask = chromeID == device.chromeIdentifier ? device.record.framebufferMaskURL : nil
-                chrome = try await DeviceThumbnailChromeRenderer(identifier: chromeID,
+                chrome = try await chromeRenderer.prepare(identifier: chromeID,
                     maskURL: mask ?? deviceMask, context: device.serviceContext)
             } else { chrome = nil }
             guard self.adapter != nil else { return }
@@ -360,9 +364,8 @@ package final class SimulatorScreenThumbnail: DeviceThumbnailSource {
             let orientation = try messages.send("uiOrientation", to: properties, as: UInt32.self)
             let angle = SimScreenUIOrientation.displayAngle(orientation) * .pi / 180
             let scale = try unsafe runtime.display.screenScale.unsafeInvoke(on: screen.object)
-            let chrome = try screen.chrome?.chrome(
-                displaySize: CGSize(width: CGFloat(surface.width) / scale, height: CGFloat(surface.height) / scale),
-                cornerRadius: screenCornerRadius)
+            let size = CGSize(width: CGFloat(surface.width) / scale, height: CGFloat(surface.height) / scale)
+            let chrome = try screen.chrome?(size, screenCornerRadius)
             onFrame?(DeviceThumbnailFrame(surface: surface, rotation: angle, chrome: chrome))
             return
         }

@@ -200,9 +200,15 @@ extension ManagerModelTests {
         let inventory = [identifier: InventoryDevice.simulator(device)]
         let source = ThumbnailTestSource()
         var receive: ((DeviceThumbnailFrame?) -> Void)?
-        let store = DeviceThumbnailStore { _, frame, _ in receive = frame; return source }
+        var artwork: DeviceThumbnailChromeRenderer?
+        let store = DeviceThumbnailStore { _, renderer, frame, _ in
+            artwork = renderer
+            receive = frame
+            return source
+        }
         store.update(visible: [identifier], inventory: inventory)
         try await wait { receive != nil }
+        let firstBoot = try #require(artwork)
         let surface = try #require(IOSurface(properties: [.width: 128, .height: 256, .bytesPerElement: 4,
                                                           .pixelFormat: 0x42475241]))
         receive?(DeviceThumbnailFrame(surface: surface))
@@ -215,6 +221,7 @@ extension ManagerModelTests {
         receive = nil
         store.update(visible: [identifier], inventory: inventory)
         try await wait { receive != nil && store.image(for: identifier) != nil }
+        #expect(artwork === firstBoot)
         let image = try #require(store.image(for: identifier))
         #expect(image.width == 48 && image.height == 96)
         // A queued callback from the stopped subscription cannot replace the frozen image.
@@ -228,6 +235,10 @@ extension ManagerModelTests {
         store.update(visible: [identifier], inventory: inventory)
         store.update(visible: [], inventory: inventory)
         try await wait { store.image(for: identifier) != nil }
+        let restarted = device.inventoryCopy(ownerXcodeURL: nil, lastBootDate: .now)
+        store.update(visible: [identifier], inventory: [identifier: .simulator(restarted)])
+        try await wait { artwork !== firstBoot }
+        #expect(store.image(for: identifier) == nil)
         store.update(visible: [], inventory: [:])
         #expect(store.image(for: identifier) == nil)
     }
@@ -241,7 +252,7 @@ extension ManagerModelTests {
         var sources: [Int: ThumbnailTestSource] = [:]
         var receive: [Int: (DeviceThumbnailFrame?) -> Void] = [:]
         var fail: [Int: (any Error) -> Void] = [:]
-        let store = DeviceThumbnailStore(connect: { _, frame, failure in
+        let store = DeviceThumbnailStore(connect: { _, _, frame, failure in
             attempts += 1
             if attempts == 1 { throw SimulatorError.unavailable("Screen is still starting") }
             let source = ThumbnailTestSource()
@@ -301,7 +312,7 @@ extension ManagerModelTests {
                                 runtimeName: "iOS", productFamily: "iPhone", state: .booted)
         }
         var sources: [String: ThumbnailTestSource] = [:]
-        let thumbnails = DeviceThumbnailStore { device, _, _ in
+        let thumbnails = DeviceThumbnailStore { device, _, _, _ in
             let source = ThumbnailTestSource()
             sources[device.identifier] = source
             return source

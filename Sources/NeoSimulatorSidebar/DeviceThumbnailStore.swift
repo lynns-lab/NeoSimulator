@@ -7,11 +7,13 @@ import NeoSimulatorDeviceIO
 /// Keeps only small frozen images for rows which are not receiving live frames.
 @MainActor
 final class DeviceThumbnailStore {
-    typealias Connect = @MainActor (SimulatorHostDevice, @escaping (DeviceThumbnailFrame?) -> Void,
-                         @escaping (any Error) -> Void) async throws -> any DeviceThumbnailSource
+    typealias Connect = @MainActor (SimulatorHostDevice, DeviceThumbnailChromeRenderer,
+                                    @escaping (DeviceThumbnailFrame?) -> Void,
+                                    @escaping (any Error) -> Void) async throws -> any DeviceThumbnailSource
 
-    private final class Entry {
+    @MainActor private final class Entry {
         let device: SimulatorHostDevice
+        let chrome = DeviceThumbnailChromeRenderer()
         var active = false
         var generation = 0
         var source: (any DeviceThumbnailSource)?
@@ -67,6 +69,7 @@ final class DeviceThumbnailStore {
             entries[identifier] = entry
             entry.active = true
             let connect = connect
+            let chrome = entry.chrome
             let waitToRetry = waitToRetry
             entry.receiving = Task(priority: .utility) { [weak self, weak entry] in
                 var retrySeconds = 1
@@ -79,7 +82,7 @@ final class DeviceThumbnailStore {
                     } else { return }
                     let (failures, continuation) = AsyncStream<any Error>.makeStream(bufferingPolicy: .bufferingNewest(1))
                     do {
-                        let source = try await connect(device, { [weak self, weak entry] frame in
+                        let source = try await connect(device, chrome, { [weak self, weak entry] frame in
                             guard let self, let entry, self.entries[identifier] === entry,
                                   entry.active, entry.generation == generation else { return }
                             entry.freezing?.cancel()
