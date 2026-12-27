@@ -2,18 +2,17 @@ import Foundation
 
 extension XcodeInstallationInspector {
     package nonisolated(nonsending) func discoverXcodes(searchLocations: [URL] = [
-        URL(fileURLWithPath: "/Applications"),
-        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications"),
+        URL(filePath: "/Applications", directoryHint: .isDirectory),
+        FileManager.default.homeDirectoryForCurrentUser.appending(path: "Applications", directoryHint: .isDirectory),
     ]) async throws -> [XcodeInstallation] {
         var discovered: [URL: XcodeInstallation] = [:]
         if let selected = try await selectedXcodeIfUsable() { discovered[selected.applicationURL] = selected }
         for root in searchLocations {
             guard let entries = try? FileManager.default.contentsOfDirectory(
-                at: root, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]
+                at: root.resolvingSymlinksInPath(), includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]
             ) else { continue }
             for entry in entries where entry.pathExtension == "app" {
-                let url = entry.resolvingSymlinksInPath().standardizedFileURL
-                guard discovered[url] == nil, let xcode = try? xcode(at: url) else { continue }
+                guard let xcode = xcodeInSearchDirectory(at: entry), discovered[xcode.applicationURL] == nil else { continue }
                 discovered[xcode.applicationURL] = xcode
             }
         }

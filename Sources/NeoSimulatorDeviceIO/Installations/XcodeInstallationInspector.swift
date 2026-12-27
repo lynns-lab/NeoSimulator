@@ -93,10 +93,18 @@ package struct XcodeInstallationInspector {
         return contentsURL.deletingLastPathComponent().standardizedFileURL
     }
 
+    func xcodeInSearchDirectory(at entry: URL) -> XcodeInstallation? {
+        // Skip unrelated apps before resolving paths. Validate the resolved bundle in case a link changed.
+        guard (try? applicationInfo(at: entry))?.bundleIdentifier == ToolConstants.xcodeBundleIdentifier else { return nil }
+        return try? xcode(at: entry)
+    }
+
+    private func applicationInfo(at url: URL) throws -> BundleMetadata {
+        try bundleMetadata(at: url.appending(path: "Contents/Info.plist", directoryHint: .notDirectory))
+    }
+
     private func inspectXcode(at applicationURL: URL) throws -> XcodeInstallation {
-        let info = try bundleMetadata(
-            at: applicationURL.appendingPathComponent("Contents/Info.plist")
-        )
+        let info = try applicationInfo(at: applicationURL)
         guard info.bundleIdentifier == ToolConstants.xcodeBundleIdentifier,
               let versionString = info.version
         else {
@@ -108,7 +116,7 @@ package struct XcodeInstallationInspector {
         let version = try ToolVersion(versionString)
 
         let versionInfo = try bundleMetadata(
-            at: applicationURL.appendingPathComponent("Contents/version.plist")
+            at: applicationURL.appending(path: "Contents/version.plist", directoryHint: .notDirectory)
         )
         guard let buildVersion = versionInfo.build else {
             throw DeviceIOError.unavailable(
