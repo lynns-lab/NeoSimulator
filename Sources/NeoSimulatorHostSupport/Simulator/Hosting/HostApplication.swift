@@ -70,7 +70,7 @@ package final class HostApplication: NSObject, NSApplicationDelegate, DeviceBrow
                 let action = notification.userInfo?["action"] as? String
                 let udid = notification.userInfo?["udid"] as? String
                 let path = notification.userInfo?["deviceSetPath"] as? String
-                let identifier = udid.map { SimulatorDeviceIdentifier($0, deviceSetPath: path) }
+                let identifier = udid.map { SimulatorDeviceIdentifier($0, resolvedDeviceSetPath: path) }
                 let requestIdentifier = notification.userInfo?["requestIdentifier"] as? String
                 let keepRunning = (notification.userInfo?["keepRunning"] as? Bool)
                     ?? (notification.userInfo?["keepRunning"] as? String).flatMap(Bool.init)
@@ -92,7 +92,7 @@ package final class HostApplication: NSObject, NSApplicationDelegate, DeviceBrow
         ) { [weak self] notification in
             let udid = notification.object as? String
             let path = notification.userInfo?["deviceSetPath"] as? String
-            let identifier = udid.map { SimulatorDeviceIdentifier($0, deviceSetPath: path) }
+            let identifier = udid.map { SimulatorDeviceIdentifier($0, resolvedDeviceSetPath: path) }
             MainActor.assumeIsolated {
                 guard let self, let identifier else { return }
                 do { try self.engine.refreshLocationSelection(for: identifier) }
@@ -318,9 +318,7 @@ package final class HostApplication: NSObject, NSApplicationDelegate, DeviceBrow
             applicationPath: Bundle.main.bundleURL.standardizedFileURL.path,
             xcodePath: runtime.xcodeURL.standardizedFileURL.path,
             sessionIdentifier: sessionIdentifier,
-            deviceIdentifiers: engine.registrationDeviceIdentifiers.map {
-                .simulator(udid: $0.identifier, deviceSetPath: $0.deviceSetPath)
-            },
+            deviceIdentifiers: engine.registrationDeviceIdentifiers.map(DeviceInventoryID.simulator),
             ownerProcessIdentifier: owner?.processIdentifier, ownerLaunchDate: owner?.launchDate)
         try JSONEncoder().encode(registration).write(to: url, options: .atomic)
         DistributedNotificationCenter.default().postNotificationName(

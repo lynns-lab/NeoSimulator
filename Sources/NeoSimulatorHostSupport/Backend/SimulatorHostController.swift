@@ -332,7 +332,9 @@ package actor SimulatorHostController {
     }
 
     package func pairSimulators(watch: String, phone: String, context: SimulatorCreationContext) async throws {
-        let devices = Set([watch, phone].map { DeviceInventoryID.simulator(udid: $0, deviceSetPath: context.deviceSetPath) })
+        let devices = Set([watch, phone].map {
+            DeviceInventoryID.simulator(SimulatorDeviceIdentifier($0, resolvedDeviceSetPath: context.deviceSetPath))
+        })
         try await operation(.devices(devices)) {
             let xcode = try await self.resolveXcode(context.xcodeURL)
             _ = try await self.runSimctl(xcode: xcode, arguments: ["pair", watch, phone], deviceSetPath: context.deviceSetPath)
@@ -536,7 +538,7 @@ package actor SimulatorHostController {
                                 let output = try await SystemCommandRunner().runCancellable(
                                     .simctl(
                                         xcodeURL: xcode.applicationURL,
-                                        arguments: ["boot", identifier], deviceSetPath: device.deviceSetPath,
+                                        arguments: ["boot", identifier], deviceSet: device.address.location,
                                         policy: .cancellable))
                                 guard output.terminationStatus == 0 else {
                                     throw HostOperationError.io("simctl", output.stderrText)
@@ -870,19 +872,19 @@ package actor SimulatorHostController {
         if let owner { candidates = [try await resolveXcode(URL(fileURLWithPath: owner.xcodePath))] }
         else { candidates = try await availableXcodes() }
         let selected = try await Self.managementDevice(for: original, xcodeURLs: candidates.map(\.applicationURL),
-            readCatalog: { try await self.readManagementCatalog(xcodeURL: $0, path: $1) })
+            readCatalog: { try await self.readManagementCatalog(xcodeURL: $0, deviceSet: $1) })
         return DeviceManagementContext(device: selected.device, xcodeURL: selected.xcodeURL, renderer: requiresRenderer ? owner : nil)
     }
 
     package static func managementDevice(for original: SimulatorHostDevice, xcodeURLs: [URL],
-                                 readCatalog: @Sendable (URL, String?) async throws -> [SimulatorHostDevice]) async throws
+                                 readCatalog: @Sendable (URL, DeviceSetLocation) async throws -> [SimulatorHostDevice]) async throws
         -> (device: SimulatorHostDevice, xcodeURL: URL) {
         var unavailable: (device: SimulatorHostDevice, xcodeURL: URL)?
         var firstFailure: (any Error)?
         for xcodeURL in xcodeURLs {
             do {
-                let current = try await readCatalog(xcodeURL, original.deviceSetPath)
-                guard let device = current.first(where: { $0.identifier == original.identifier }) else { continue }
+                let current = try await readCatalog(xcodeURL, original.address.location)
+                guard let device = current.first(where: { $0.inventoryID == original.inventoryID }) else { continue }
                 if device.isAvailable { return (device, xcodeURL) }
                 if unavailable == nil { unavailable = (device, xcodeURL) }
             } catch is CancellationError { throw CancellationError() }
@@ -894,9 +896,9 @@ package actor SimulatorHostController {
     }
 
     @concurrent
-    private func readManagementCatalog(xcodeURL: URL, path: String?) async throws -> [SimulatorHostDevice] {
+    private func readManagementCatalog(xcodeURL: URL, deviceSet: DeviceSetLocation) async throws -> [SimulatorHostDevice] {
         try await reads.read {
-            try await SimulatorDeviceCatalog.read(xcodeURL: xcodeURL, deviceSetPath: path, includeUnavailable: true)
+            try await SimulatorDeviceCatalog.read(xcodeURL: xcodeURL, deviceSet: deviceSet, includeUnavailable: true)
         }
     }
 
@@ -1071,18 +1073,18 @@ package actor SimulatorHostController {
         continuation.resume(throwing: CancellationError())
         admitOperations()
     }
-    /// For a change. A catalog read goes through ``readSimulatorCatalog(xcode:deviceSetPath:)`` instead.
+    /// For a change. A catalog read goes through ``readSimulatorCatalog(xcode:deviceSet:)`` instead.
     @concurrent
     private func runSimctl(xcode: XcodeInstallation, arguments: [String], deviceSetPath: String? = nil) async throws -> Data {
-        let output = try await SystemCommandRunner().run(.simctl(xcodeURL: xcode.applicationURL, arguments: arguments, deviceSetPath: deviceSetPath, policy: .uninterrupted))
+        let output = try await SystemCommandRunner().run(.simctl(xcodeURL: xcode.applicationURL, arguments: arguments, deviceSet: .init(resolvedPath: deviceSetPath), policy: .uninterrupted))
         guard output.terminationStatus == 0 else { throw HostOperationError.io("simctl", output.stderrText) }
         return output.stdout
     }
 
     @concurrent
-    private func readSimulatorCatalog(xcode: XcodeInstallation, deviceSetPath: String? = nil) async throws -> [SimulatorHostDevice] {
+    private func readSimulatorCatalog(xcode: XcodeInstallation, deviceSet: DeviceSetLocation = .init()) async throws -> [SimulatorHostDevice] {
         try await reads.read {
-            try await SimulatorDeviceCatalog.read(xcodeURL: xcode.applicationURL, deviceSetPath: deviceSetPath)
+            try await SimulatorDeviceCatalog.read(xcodeURL: xcode.applicationURL, deviceSet: deviceSet)
         }
     }
 
@@ -1108,7 +1110,7 @@ package actor SimulatorHostController {
         }
         var diagnostic: String?
         let combined = try await SimulatorDeviceCatalog.appendingTestingDevices(to: devices, readTesting: {
-            try await self.readSimulatorCatalog(xcode: xcode, deviceSetPath: path)
+            try await self.readSimulatorCatalog(xcode: xcode, deviceSet: .init(resolvedPath: path))
         }, onFailure: { error in
             diagnostic = "\(path): \(error.localizedDescription)"
         })
@@ -1130,13 +1132,14 @@ package struct XcodeSimulatorConnection: Sendable, Equatable {
     }
     package let event: Event
     package let deviceIdentifier: String
-    package var deviceID: DeviceInventoryID { .simulator(udid: deviceIdentifier, deviceSetPath: deviceSetPath) }
+    package let deviceID: DeviceInventoryID
     package let xcodeURL: URL
     package let deviceSetPath: String?
 
     package init(event: Event, deviceIdentifier: String, xcodeURL: URL, deviceSetPath: String? = nil) {
         self.event = event
         self.deviceIdentifier = deviceIdentifier
+        deviceID = .simulator(udid: deviceIdentifier, deviceSetPath: deviceSetPath)
         self.xcodeURL = xcodeURL
         self.deviceSetPath = deviceSetPath
     }

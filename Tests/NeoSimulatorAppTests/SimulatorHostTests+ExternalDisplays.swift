@@ -579,6 +579,8 @@ extension SimulatorHostTests {
         changes.abandon(changesThrough: ended)
         changes.apply(.size640x480, through: next, savesCarPlayConfiguration: false) { Issue.record("\($0)") }
 
+        // The next change is queued only after the abandoned request answers its cancellation.
+        try await waitForStates(of: worker.channel, [.running, .waiting])
         try await finishCall(holding, on: worker)
         try await wait { !changes.isBusy }
         #expect(worker.calls == ["another call", "set the external display's mode", "last call"])

@@ -181,6 +181,37 @@ extension SimulatorHostTests {
     }
 
     @Test(.timeLimit(.minutes(1)))
+    func aPendingNativeOpenDoesNotFollowARedirectedDeviceSet() async throws {
+        let runtime = try await makeRuntime()
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let first = directory.appendingPathComponent("First")
+        let second = directory.appendingPathComponent("Second")
+        try FileManager.default.createDirectory(at: first, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try FileManager.default.createDirectory(at: second, withIntermediateDirectories: false)
+        let selected = runtime.io.openDeviceSet(at: first.path)
+        try FileManager.default.removeItem(at: first)
+        try FileManager.default.createSymbolicLink(at: first, withDestinationURL: second)
+
+        let locationError = try await #require(throws: DeviceIOError.self) {
+            _ = try await SimulatorDeviceSet.load(xcodeURL: runtime.xcodeURL, location: selected.address.location)
+        }
+        #expect(locationError.identifier == "simulator-device-set")
+        let catalogError = try await #require(throws: DeviceIOError.self) { _ = try await selected.inventory() }
+        let clientError = try await #require(throws: DeviceIOError.self) {
+            _ = try await selected.client(withIdentifier: UUID().uuidString)
+        }
+        #expect(catalogError.identifier == "simulator-device-set")
+        #expect(clientError.identifier == "simulator-device-set")
+        let catalogRead = try await #require(throws: DeviceIOError.self) {
+            _ = try await SimulatorDeviceCatalog.read(xcodeURL: runtime.xcodeURL, deviceSet: selected.address.location)
+        }
+        #expect(catalogRead.identifier == "simulator-device-set")
+        let current = runtime.io.openDeviceSet(at: first.path)
+        #expect(current !== selected && current === runtime.io.openDeviceSet(at: second.path))
+    }
+
+    @Test(.timeLimit(.minutes(1)))
     func nativeDeviceSetDoesNotRefreshTheCatalogForBootProgressOrDeviceIO() async throws {
         let runtime = try await makeRuntime()
         let interface = runtime.io.coreSimulator
@@ -309,6 +340,657 @@ extension SimulatorHostTests {
         #expect(!releasedWhileHeld)
         device = nil
         #expect(await release.ends(before: .now + .seconds(5)))
+    }
+
+    @Test(.timeLimit(.minutes(1)), arguments: [false, true])
+    func aRunningHostFollowsTheSelectedTestingSetOnRefreshAndOpen(refreshFirst: Bool) async throws {
+        let files = FileManager.default
+        let second = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let link = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try files.createDirectory(at: second, withIntermediateDirectories: true)
+        defer { try? files.removeItem(at: second) }
+        let (host, first, _, cleanUp) = try await makeHostWithListedTestingDevice(using: link)
+        defer { cleanUp() }
+        try await host.openSimulatorLocally(withIdentifier: first, bootIfNeeded: false)
+        let next = SimulatorDeviceIdentifier(first.identifier, deviceSetPath: second.path)
+        _ = host.runtime.openDeviceSet(at: second.path) { [SimulatorDeviceRecord(listed: first.identifier, deviceSetPath: $0)] }
+        try files.removeItem(at: link)
+        try files.createSymbolicLink(at: link, withDestinationURL: second)
+
+        if refreshFirst {
+            let listed = try await host.readAvailableDevices().filter { $0.id.identifier == first.identifier }
+            #expect(listed.map(\.id) == [next])
+            try await host.openSimulatorLocally(withIdentifier: next, bootIfNeeded: false)
+        } else {
+            // An unrelated default-set refresh cannot hold up opening a testing device.
+            let channel = host.runtime.openDeviceSet().channel
+            let release = DispatchSemaphore(value: 0)
+            let holding = Task { try await channel.read("hold the default set", limit: .seconds(30)) { release.wait() } }
+            defer { release.signal() }
+            try await waitForStates(of: channel, [.running])
+            let opening = Task { try await host.openSimulatorLocally(withIdentifier: next, bootIfNeeded: false) }
+            #expect(await opening.ends(before: .now + .seconds(2)))
+            release.signal()
+            try await holding.value
+            try await opening.value
+        }
+        #expect(host.ownedDeviceIdentifiers == [first, next])
+        for id in [first, next] {
+            let running = try await host.waitForDevice(id, until: { $0.simulatorState == .booted }, deadline: .now + .seconds(5))
+            #expect(running?.identity == id)
+        }
+        try await host.releasePresentation(for: first)
+        let (selected, state) = try await host.guestState(for: first, shuttingDown: true)
+        #expect(state == .booted)
+        let running = try await host.waitForDevice(selected, until: { $0.simulatorState == .booted }, deadline: .now + .seconds(5))
+        #expect(running?.identity == first)
+        #expect(try await host.readDevice(first) == nil)
+        #expect(try await host.readDevice(next)?.identity == next)
+        try await host.stop()
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func aHostObservesTheNewTestingSetWhenItsDirectoryAppears() async throws {
+        let (host, previous, _, cleanUp) = try await makeHostWithListedTestingDevice()
+        defer { cleanUp() }
+        let files = FileManager.default
+        let parent = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try files.createDirectory(at: parent, withIntermediateDirectories: true)
+        defer { try? files.removeItem(at: parent) }
+        let directory = parent.appendingPathComponent("Later/Devices")
+        let next = SimulatorDeviceIdentifier(previous.identifier, deviceSetPath: directory.path)
+        HostPreferences.defaults.set(directory.path, forKey: HostPreferences.testingDeviceSetPath)
+        _ = host.runtime.openDeviceSet(at: directory.path) { [SimulatorDeviceRecord(listed: next.identifier, deviceSetPath: $0)] }
+        #expect(try await !host.readAvailableDevices().contains { $0.id == previous })
+        #expect(!host.isObservingTestingSet)
+
+        let (scans, report) = AsyncStream<Void>.makeStream()
+        host.onOwnershipChange = { _ in report.yield() }
+        try files.createDirectory(at: directory, withIntermediateDirectories: true)
+        for await _ in scans where host.availableSimulatorDevices().contains(where: { $0.id == next }) { break }
+        #expect(host.isObservingTestingSet)
+        try await host.stop()
+        #expect(!host.isObservingTestingSet)
+    }
+
+    @Test(.timeLimit(.minutes(1)), arguments: [false, true])
+    func aRefreshThatChangesSetsWaitsForTheNewCatalog(registering: Bool) async throws {
+        let (host, id, channel, cleanUp) = try await makeHostWithListedTestingDevice()
+        defer { cleanUp() }
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let releaseOld = DispatchSemaphore(value: 0)
+        let releaseNew = DispatchSemaphore(value: 0)
+        defer { releaseOld.signal(); releaseNew.signal() }
+        let hold = Task { try await channel.read("hold the old set", limit: .seconds(30)) { releaseOld.wait() } }
+        try await waitForStates(of: channel, [.running])
+        let earlier = Task { try await host.readAvailableDevices() }
+        try await waitForStates(of: channel, [.running, .waiting])
+        let next = SimulatorDeviceIdentifier(id.identifier, deviceSetPath: directory.path)
+        let (starts, started) = AsyncStream<Void>.makeStream()
+        let firstRead = Mutex(!registering)
+        let replacement = host.runtime.openDeviceSet(at: directory.path) { path in
+            if firstRead.withLock({ value in defer { value = false }; return value }) {
+                started.yield()
+                releaseNew.wait()
+            }
+            return [SimulatorDeviceRecord(listed: next.identifier, deviceSetPath: path)]
+        }
+        let registration = Task {
+            if registering {
+                try await replacement.channel.read("hold the subscription", limit: .seconds(30)) { releaseNew.wait() }
+            }
+        }
+        if registering { try await waitForStates(of: replacement.channel, [.running]) }
+        HostPreferences.defaults.set(directory.path, forKey: HostPreferences.testingDeviceSetPath)
+        let later = Task { try await host.readAvailableDevices() }
+        if registering {
+            try await waitForStates(of: replacement.channel, [.running, .waiting])
+        } else {
+            var start = starts.makeAsyncIterator()
+            await start.next()
+        }
+        releaseOld.signal()
+        try await hold.value
+        #expect(await !earlier.ends(before: .now + .milliseconds(100)))
+        releaseNew.signal()
+        try await registration.value
+        for read in [earlier, later] {
+            let devices = try await read.value
+            #expect(devices.contains { $0.id == next })
+            #expect(!devices.contains { $0.id == id })
+        }
+        try await host.stop()
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func aNewSelectionCanScanWhileThePreviousScanIsStillBlocked() async throws {
+        let (host, id, channel, cleanUp) = try await makeHostWithListedTestingDevice()
+        defer { cleanUp() }
+        let standard = try await host.runtime.openDeviceSet().resolvedPath()
+        let gate = DispatchSemaphore(value: 0)
+        defer { gate.signal() }
+        let hold = Task { try await channel.read("hold the old set", limit: .seconds(30)) { gate.wait() } }
+        try await waitForStates(of: channel, [.running])
+        host.rescan(for: id)
+        try await waitForStates(of: channel, [.running, .waiting])
+        let (scans, report) = AsyncStream<Void>.makeStream()
+        host.onOwnershipChange = { [weak host] _ in
+            if let host, !host.isObservingTestingSet { report.yield() }
+        }
+        let current = Task { var scan = scans.makeAsyncIterator(); await scan.next() }
+        HostPreferences.defaults.set(standard, forKey: HostPreferences.testingDeviceSetPath)
+        #expect(try await !host.readAvailableDevices().contains { $0.id == id })
+        #expect(await current.ends(before: .now + .seconds(2)))
+        gate.signal()
+        try await hold.value
+        report.finish()
+        try await host.stop()
+    }
+
+    @Test(.timeLimit(.minutes(1)), arguments: [false, true])
+    func aFailedTestingSetScanKeepsTheGuestWithoutInterruptingOtherDevices(switchSets: Bool) async throws {
+        let failure = DeviceOperationFailure.noAnswer(operation: "read the device set", limit: DeviceOperationLimit.deviceSet)
+        let blocked = Mutex(false)
+        let (host, id, _, cleanUp) = try await makeHostWithListedTestingDevice {
+            if blocked.withLock({ $0 }) { throw failure }
+            return .booted
+        }
+        defer { cleanUp() }
+        host.adopt(id)
+        if switchSets {
+            let standard = try await host.runtime.openDeviceSet().resolvedPath()
+            HostPreferences.defaults.set(standard, forKey: HostPreferences.testingDeviceSetPath)
+            _ = try await host.readAvailableDevices()
+        }
+        host.onError = { Issue.record($0) }
+        blocked.withLock { $0 = true }
+        await host.rescanAfterOperation(on: id)
+        #expect(host.ownedDeviceIdentifiers.contains(id))
+        #expect(host.runtime.openDeviceSet(at: id.deviceSetPath).devices.first?.simulatorState == .booted)
+        await #expect(throws: failure) { try await host.readDevice(id) }
+        blocked.withLock { $0 = false }
+        try await host.stop()
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func enablingTestingDevicesDoesNotWaitForAHeldDefaultSetAndRecoveryRescansBoth() async throws {
+        let (host, id, _, cleanUp) = try await makeHostWithListedTestingDevice(initiallyVisible: false)
+        defer { host.shutdown(); cleanUp() }
+        let channel = host.runtime.openDeviceSet().channel
+        let release = DispatchSemaphore(value: 0)
+        defer { release.signal() }
+        await #expect(throws: DeviceOperationFailure.noAnswer(operation: "hold the default set", limit: .milliseconds(20))) {
+            try await channel.read("hold the default set", limit: .milliseconds(20)) { release.wait() }
+        }
+        // A default guest disappeared during the missed updates. The testing set cannot report its absence.
+        let removed = SimulatorDeviceIdentifier(UUID().uuidString)
+        host.adopt(removed)
+        host.toggleShowTestingDevices()
+        #expect(try await host.readDevice(id)?.identity == id)
+        #expect(host.ownedDeviceIdentifiers.contains(removed))
+        release.signal()
+        try await wait { host.isObservingTestingSet && !host.ownedDeviceIdentifiers.contains(removed) }
+        try await host.stop()
+    }
+
+    @Test(.timeLimit(.minutes(1)), arguments: [false, true])
+    func aScreenStillManagesItsOwnDeviceAfterTheCatalogSwitchesSets(compact: Bool) async throws {
+        let (host, device, _, cleanUp) = try await makeHostWithListedTestingDevice()
+        defer { cleanUp() }
+        let snapshot = try #require(host.availableSimulatorDevices().first { $0.id == device })
+        let original = InventoryDevice.simulator(SimulatorHostDevice(presenting: snapshot, ownerXcodeURL: nil))
+        let source = ManagerModelSource(devices: [original])
+        let manager = SimulatorManagerModel(source: source)
+        try await manager.registry.refresh(.simulators)
+        let model = try #require(manager.registry.device(for: original.id))
+        let screens = DeviceScreens(model: manager)
+        var configuration = SimulatorContextConfiguration()
+        configuration.guestLifetime = screens.guestLifetime(compact: compact)
+        let context = SimulatorContext(engine: host, configuration: configuration)
+        let events = host.presentationEvents()
+        let controller = try makeController(TestDisplay(), device: device.identifier, deviceSetPath: device.deviceSetPath,
+            onRestart: { events.onRestart($0, $1) }, onShutDown: { events.onShutDown?($0) }, model: model)
+        defer { controller.invalidate() }
+        screens.attach(controller, as: original.id, compact: compact)
+
+        let replacement = InventoryDevice.simulator(SimulatorHostDevice(identifier: device.identifier, name: "Other",
+            descriptiveName: "Other", runtimeIdentifier: snapshot.runtimeIdentifier, runtimeName: snapshot.runtimeName,
+            productFamily: "iPhone", state: .booted, deviceSet: .init("/second")))
+        await source.setDevices([replacement])
+        try await manager.registry.refresh(.simulators)
+        #expect(manager.inventory(for: original.id) == nil)
+        #expect(manager.inventory(for: replacement.id) != nil)
+
+        var prepared: [ManagerModelSource.Event] = []
+        manager.beforeManagingSimulators = { action, devices in prepared.append(.manage(action, devices.map(\.id))) }
+        for action in [DeviceManagementAction.restart, .erase, .shutdown] {
+            switch action {
+            case .restart: controller.restart()
+            case .erase: events.onRestart(controller, true)
+            default: controller.shutDown()
+            }
+            try await wait { !manager.operations.isManaging(original.id) }
+        }
+        #expect(prepared == [.manage(.restart, [original.id]), .manage(.erase, [original.id]), .manage(.shutdown, [original.id])])
+        #expect(await source.managementRequests == 3)
+        try await context.invalidate()
+    }
+
+    @Test func aUDIDSelectsOneOpenSimulatorAcrossMainAndCompactScreens() throws {
+        let screens = DeviceScreens(model: SimulatorManagerModel(source: ManagerModelSource(devices: [])))
+        let udid = UUID().uuidString
+        #expect(throws: SignInRefusal.self) { try screens.signInSession(withUDID: udid) }
+        let compact = try makeController(TestDisplay(), device: udid, deviceSetPath: "/first")
+        defer { compact.invalidate() }
+        screens.attach(compact, as: .simulator(compact.session.device.id), compact: true)
+        #expect(try screens.signInSession(withUDID: udid.lowercased()) === compact.session)
+        let main = try makeController(TestDisplay(), device: udid, deviceSetPath: "/first")
+        defer { main.invalidate() }
+        screens.attach(main, as: .simulator(main.session.device.id))
+        #expect(try screens.signInSession(withUDID: udid) === main.session)
+        let other = try makeController(TestDisplay(), device: udid, deviceSetPath: "/second")
+        defer { other.invalidate() }
+        screens.attach(other, as: .simulator(other.session.device.id), compact: true)
+        #expect(throws: SignInRefusal.self) { try screens.signInSession(withUDID: udid.lowercased()) }
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func aHiddenPresentationDoesNotKeepTheNextScreenWaitingForItsRestart() async throws {
+        let (host, id, _, cleanUp) = try await makeHostWithListedTestingDevice()
+        defer { host.shutdown(); cleanUp() }
+        let device = try #require(host.availableSimulatorDevices().first { $0.id == id })
+        let controller = try makeController(TestDisplay(), device: id.identifier, deviceSetPath: id.deviceSetPath,
+                                            externalDisplayChanges: host.externalDisplayChanges(of: device))
+        host.adopt(id)
+        try host.present(controller, for: id)
+        try await host.preparePresentationForRestart(for: id)
+        host.toggleShowTestingDevices()
+        try await wait { host.presentation(for: id) == nil }
+        // The manager finishes only the presentations it still has.
+        host.toggleShowTestingDevices()
+        #expect(try await host.readDevice(id)?.identity == id)
+        try await host.releasePresentation(for: id)
+        #expect(host.shouldConnect(id))
+        try await host.stop()
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func anOpenThatEndsWhileHiddenStopsObservingThePreviousSet() async throws {
+        let (host, id, channel, cleanUp) = try await makeHostWithListedTestingDevice()
+        defer { host.shutdown(); cleanUp() }
+        let gate = DispatchSemaphore(value: 0)
+        defer { gate.signal() }
+        let hold = Task { try await channel.read("hold the set", limit: .seconds(30)) { gate.wait() } }
+        try await waitForStates(of: channel, [.running])
+        let opening = Task { try await host.openSimulatorLocally(withIdentifier: id, bootIfNeeded: false) }
+        try await waitForStates(of: channel, [.running, .waiting])
+        host.toggleShowTestingDevices()
+        try await wait { !host.isObservingTestingSet }
+        await host.rescanAfterOperation(on: SimulatorDeviceIdentifier(UUID().uuidString))
+        opening.cancel()
+        await #expect(throws: CancellationError.self) { try await opening.value }
+        // The channel is still held. Only cancelling this set's native subscription queues cleanup here.
+        #expect(await channel.unresolvedOperations().contains { $0.state == .cleanup })
+        gate.signal()
+        try await hold.value
+        try await host.stop()
+    }
+
+    @Test(.timeLimit(.minutes(1)), arguments: [false, true])
+    func aRestartRescansItsOwnSetBeforeReleasingOwnership(cancelled: Bool) async throws {
+        let state = Mutex(SimulatorDeviceState.booted)
+        let (host, id, _, cleanUp) = try await makeHostWithListedTestingDevice { state.withLock { $0 } }
+        defer { cleanUp() }
+        host.adopt(id)
+        let set = host.runtime.openDeviceSet(at: id.deviceSetPath)
+        let standard = try await host.runtime.openDeviceSet().resolvedPath()
+        // Only a scan of the previous set can release this guest.
+        let removed = SimulatorDeviceIdentifier(UUID().uuidString, deviceSetPath: id.deviceSetPath)
+        host.adopt(removed)
+        HostPreferences.defaults.set(standard, forKey: HostPreferences.testingDeviceSetPath)
+        _ = try await host.readAvailableDevices()
+        try await wait { !host.ownedDeviceIdentifiers.contains(removed) }
+        state.withLock { $0 = .shutDown }
+        try await set.refresh()
+        state.withLock { $0 = .booted }
+        let restart = Task {
+            if cancelled { withUnsafeCurrentTask { $0?.cancel() } }
+            await host.rescanAfterOperation(on: id)
+        }
+        await restart.value
+        #expect(set.devices.first?.simulatorState == .booted)
+        #expect(host.ownedDeviceIdentifiers.contains(id))
+        try await host.stop()
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func keepingGuestsRunningAtQuitSkipsDeviceStateReads() async throws {
+        let reads = Mutex(0)
+        let (host, _, _, cleanUp) = try await makeHostWithListedTestingDevice {
+            reads.withLock { $0 += 1 }
+            return .booted
+        }
+        defer { cleanUp() }
+        let before = reads.withLock { $0 }
+        try await host.stop(keepingDevicesRunning: true)
+        #expect(reads.withLock { $0 } == before)
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func anSDKShutdownAfterTheScreenClosesStillReachesThePreviouslySelectedGuest() async throws {
+        let state = Mutex(SimulatorDeviceState.booted)
+        let (host, id, _, cleanUp) = try await makeHostWithListedTestingDevice { state.withLock { $0 } }
+        defer { cleanUp() }
+        let context = SimulatorContext(engine: host, configuration: .init())
+        let standard = try await host.runtime.openDeviceSet().resolvedPath()
+        host.adopt(id)
+        HostPreferences.defaults.set(standard, forKey: HostPreferences.testingDeviceSetPath)
+        #expect(try await !context.devices().contains { $0.id == id })
+        try await context.releaseSession(id)
+        #expect(try await host.readDevice(id) == nil)
+        state.withLock { $0 = .shutDown }
+        try await context.shutDown(id)
+        #expect(try await !context.devices().contains { $0.id == id })
+        try await context.invalidate()
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func aHeldPreviousSetDoesNotBlockTheCurrentHostsScan() async throws {
+        let (host, id, channel, cleanUp) = try await makeHostWithListedTestingDevice()
+        defer { cleanUp() }
+        let standard = try await host.runtime.openDeviceSet().resolvedPath()
+        host.adopt(id)
+        let gate = DispatchSemaphore(value: 0)
+        defer { gate.signal() }
+        let hold = Task { try await channel.read("hold the old set", limit: .seconds(30)) { gate.wait() } }
+        try await waitForStates(of: channel, [.running])
+        let (scans, report) = AsyncStream<Void>.makeStream()
+        host.onOwnershipChange = { _ in report.yield() }
+        let finished = Task { var scan = scans.makeAsyncIterator(); await scan.next() }
+        HostPreferences.defaults.set(standard, forKey: HostPreferences.testingDeviceSetPath)
+        #expect(try await !host.readAvailableDevices().contains { $0.id == id })
+        try await waitForStates(of: channel, [.running, .waiting])
+        #expect(await finished.ends(before: .now + .seconds(2)))
+        #expect(host.ownedDeviceIdentifiers.contains(id))
+        gate.signal()
+        try await hold.value
+        await finished.value
+        try await host.stop()
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func releasingAnIdleDisplayAfterSwitchingSetsCompletesCleanup() async throws {
+        let reads = Mutex(0)
+        let (host, id, _, cleanUp) = try await makeHostWithListedTestingDevice {
+            reads.withLock { $0 += 1 }
+            return .booted
+        }
+        defer { cleanUp() }
+        let device = try #require(host.availableSimulatorDevices().first { $0.id == id })
+        let changes = host.externalDisplayChanges(of: device)
+        let screen = TestExternalScreen()
+        screen.defersChanges = true
+        changes.apply(.disabled, through: screen, savesCarPlayConfiguration: false) { _ in }
+        try await wait { screen.requests.last == "off" }
+        let standard = try await host.runtime.openDeviceSet().resolvedPath()
+        HostPreferences.defaults.set(standard, forKey: HostPreferences.testingDeviceSetPath)
+        #expect(try await !host.readAvailableDevices().contains { $0.id == id })
+        await host.rescanAfterOperation(on: id)
+        screen.deliver()
+        #expect(await changes.idle(before: .now + .seconds(2)))
+        let count = reads.withLock { $0 }
+        host.rescan(for: id)
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(reads.withLock { $0 } == count)
+        try await host.releasePresentation(for: id)
+        #expect(!host.hasUnfinishedCleanup(for: id))
+        try await host.stop()
+    }
+
+    @Test(.timeLimit(.minutes(1)), arguments: [false, true])
+    func aShutdownJoiningAWindowCloseKeepsTheOriginalSetUntilTheGuestStops(closeFirst: Bool) async throws {
+        let state = Mutex(SimulatorDeviceState.booted)
+        let (host, id, _, cleanUp) = try await makeHostWithListedTestingDevice { state.withLock { $0 } }
+        defer { cleanUp() }
+        let context = SimulatorContext(engine: host, configuration: .init())
+        let standard = try await host.runtime.openDeviceSet().resolvedPath()
+        let controller = try makeController(TestDisplay(), device: id.identifier, deviceSetPath: id.deviceSetPath)
+        host.adopt(id)
+        let events = host.presentationEvents()
+        HostPreferences.defaults.set(standard, forKey: HostPreferences.testingDeviceSetPath)
+        #expect(try await !context.devices().contains { $0.id == id })
+        state.withLock { $0 = .shutDown }
+        func close() {
+            controller.invalidate()
+            events.onClose(controller, .keepRunning)
+        }
+        if closeFirst { close() }
+        let shutdown = Task.immediate { try await context.shutDown(id) }
+        if !closeFirst { close() }
+        try await shutdown.value
+        try await context.invalidate()
+    }
+
+    @Test(.timeLimit(.minutes(1)), arguments: [SimulatorDeviceState.shuttingDown, .shutDown])
+    func aScreenFromThePreviousSetEndsWithTheObservedGuestState(_ final: SimulatorDeviceState) async throws {
+        let state = Mutex(SimulatorDeviceState.booted)
+        let (host, id, _, cleanUp) = try await makeHostWithListedTestingDevice(headless: false) { state.withLock { $0 } }
+        defer { cleanUp() }
+        let standard = try await host.runtime.openDeviceSet().resolvedPath()
+        let original = host.runtime.openDeviceSet(at: id.deviceSetPath)
+        let (ends, report) = AsyncStream<SimulatorScreenEnd>.makeStream()
+        host.onChange = { [weak host] in
+            if let host, original.devices.first?.simulatorState == final { report.yield(host.screenEnd(for: id)) }
+        }
+        host.adopt(id)
+        state.withLock { $0 = final }
+        HostPreferences.defaults.set(standard, forKey: HostPreferences.testingDeviceSetPath)
+        #expect(try await !host.readAvailableDevices().contains { $0.id == id })
+        var ending = ends.makeAsyncIterator()
+        #expect(await ending.next() == (final == .shutDown ? .deviceStopped : .deviceStopping))
+        try await host.stop()
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func anEarlierRefreshCannotPutThePreviousSetBackInTheList() async throws {
+        let (host, device, channel, cleanUp) = try await makeHostWithListedTestingDevice()
+        defer { cleanUp() }
+        let standard = try await host.runtime.openDeviceSet().resolvedPath()
+        let release = DispatchSemaphore(value: 0)
+        defer { release.signal() }
+        let holding = Task { try await channel.read("hold the old set", limit: .seconds(30)) { release.wait() } }
+        try await waitForStates(of: channel, [.running])
+        let first = Task { try await host.readAvailableDevices() }
+        try await waitForStates(of: channel, [.running, .waiting])
+        HostPreferences.defaults.set(standard, forKey: HostPreferences.testingDeviceSetPath)
+        #expect(try await !host.readAvailableDevices().contains { $0.id == device })
+        release.signal()
+        try await holding.value
+        #expect(try await !first.value.contains { $0.id == device })
+        try await host.stop()
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func returningToATestingSetLeavesAReleasedGuestClosedUntilTheNextBoot() async throws {
+        let state = Mutex(SimulatorDeviceState.booted)
+        let (host, device, _, cleanUp) = try await makeHostWithListedTestingDevice(inProcess: false) { state.withLock { $0 } }
+        defer { cleanUp() }
+        try await host.openSimulatorLocally(withIdentifier: device, bootIfNeeded: false)
+        try await host.releaseDevice(device)
+        #expect(!host.shouldConnect(device))
+        let original = host.runtime.openDeviceSet(at: device.deviceSetPath)
+        let (scans, report) = AsyncStream<SimulatorDeviceState>.makeStream()
+        host.onOwnershipChange = { _ in
+            if let record = original.devices.first { report.yield(record.simulatorState) }
+        }
+        var scan = scans.makeAsyncIterator()
+        let standard = try await host.runtime.openDeviceSet().resolvedPath()
+        HostPreferences.defaults.set(standard, forKey: HostPreferences.testingDeviceSetPath)
+        #expect(try await !host.readAvailableDevices().contains { $0.id == device })
+        _ = await scan.next()
+        HostPreferences.defaults.set(device.deviceSetPath, forKey: HostPreferences.testingDeviceSetPath)
+        #expect(try await host.readAvailableDevices().contains { $0.id == device })
+        _ = await scan.next()
+        #expect(!host.shouldConnect(device))
+        state.withLock { $0 = .shutDown }
+        HostPreferences.defaults.set(standard, forKey: HostPreferences.testingDeviceSetPath)
+        _ = try await host.readAvailableDevices()
+        // The newly selected set can finish its scan before the original set answers.
+        while let reported = await scan.next(), reported != .shutDown {}
+        state.withLock { $0 = .booted }
+        HostPreferences.defaults.set(device.deviceSetPath, forKey: HostPreferences.testingDeviceSetPath)
+        #expect(try await host.readAvailableDevices().contains { $0.id == device && $0.state == .booted })
+        _ = await scan.next()
+        #expect(host.shouldConnect(device))
+        try await host.stop(keepingDevicesRunning: true)
+    }
+
+    @Test(.timeLimit(.minutes(1)), arguments: [false, true])
+    func aHandoffAfterChangingTestingSetsStillWaitsForDisplayPowerOff(afterTimeout: Bool) async throws {
+        let (host, id, _, cleanUp) = try await makeHostWithListedTestingDevice()
+        defer { cleanUp() }
+        let device = try #require(host.availableSimulatorDevices().first { $0.id == id })
+        let changes = host.externalDisplayChanges(of: device)
+        let screen = TestExternalScreen()
+        screen.defersChanges = true
+        let (controller, _) = try makeExternalDisplayController(screen, device: id.identifier, externalDisplayChanges: changes)
+        controller.perform(.externalDisplay1920x1080)
+        controller.invalidate()
+        screen.deliver()
+        try await wait { screen.requests.last == "off" }
+        let standard = try await host.runtime.openDeviceSet().resolvedPath()
+        HostPreferences.defaults.set(standard, forKey: HostPreferences.testingDeviceSetPath)
+        #expect(try await !host.readAvailableDevices().contains { $0.id == id })
+        let context = SimulatorContext(engine: host, configuration: .init())
+        if afterTimeout {
+            let defaults = HostPreferences.defaults
+            let limit = defaults.object(forKey: HostPreferences.terminationTimeout)
+            defaults.set(0.02, forKey: HostPreferences.terminationTimeout)
+            defer { defaults.set(limit, forKey: HostPreferences.terminationTimeout) }
+            await #expect(throws: SimulatorError.self) { try await context.invalidate() }
+            #expect(host.isStopped && changes.isBusy)
+        }
+        let handoff = Task { try await context.releaseSession(id) }
+        #expect(await !handoff.ends(before: .now + .milliseconds(100)))
+        screen.deliver()
+        try await handoff.value
+        #expect(!host.hasUnfinishedCleanup(for: id))
+        try await context.invalidate()
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func switchingSetsWithdrawsAPendingAutomaticConnection() async throws {
+        let (host, id, _, cleanUp) = try await makeHostWithListedTestingDevice(inProcess: false, headless: false)
+        defer { host.shutdown(); cleanUp() }
+        let standard = try await host.runtime.openDeviceSet().resolvedPath()
+        let address = DeviceAddress(identifier: id.identifier, in: id.deviceSet)
+        let channel = DeviceIOHub.shared.channel(for: .device(address))
+        let gate = DispatchSemaphore(value: 0)
+        defer { gate.signal() }
+        let hold = Task { try await channel.read("hold the guest", limit: .seconds(30)) { gate.wait() } }
+        try await waitForStates(of: channel, [.running])
+        host.toggleShowTestingDevices()
+        host.toggleShowTestingDevices()
+        try await waitForStates(of: channel, [.running, .waiting])
+        #expect(host.hasPresentations)
+        HostPreferences.defaults.set(standard, forKey: HostPreferences.testingDeviceSetPath)
+        _ = try await host.readAvailableDevices()
+        try await wait { !host.hasPresentations }
+        gate.signal()
+        try await hold.value
+        try await host.stop(keepingDevicesRunning: true)
+    }
+
+    @Test(.timeLimit(.minutes(1)), arguments: [false, true])
+    func showingTestingDevicesRetriesAFailedAutomaticConnection(switchSets: Bool) async throws {
+        // The listed guest has no native client, so every automatic attempt reports a connection failure.
+        let (host, id, _, cleanUp) = try await makeHostWithListedTestingDevice(inProcess: false, headless: false)
+        defer { host.shutdown(); cleanUp() }
+        var failures = 0
+        host.onError = { _ in failures += 1 }
+        host.toggleShowTestingDevices()
+        host.toggleShowTestingDevices()
+        try await wait { failures == 1 }
+        if switchSets {
+            let standard = try await host.runtime.openDeviceSet().resolvedPath()
+            HostPreferences.defaults.set(standard, forKey: HostPreferences.testingDeviceSetPath)
+            _ = try await host.readAvailableDevices()
+            HostPreferences.defaults.set(id.deviceSetPath, forKey: HostPreferences.testingDeviceSetPath)
+            _ = try await host.readAvailableDevices()
+        } else {
+            host.toggleShowTestingDevices()
+            host.toggleShowTestingDevices()
+        }
+        try await wait { failures == 2 }
+        try await host.stop(keepingDevicesRunning: true)
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func pendingPowerOffCannotReopenAGuestOutsideTheSelectedSet() async throws {
+        let (host, id, _, cleanUp) = try await makeHostWithListedTestingDevice(inProcess: false)
+        defer { cleanUp() }
+        let device = try #require(host.availableSimulatorDevices().first { $0.id == id })
+        let changes = host.externalDisplayChanges(of: device)
+        let screen = TestExternalScreen()
+        screen.defersChanges = true
+        changes.apply(.disabled, through: screen, savesCarPlayConfiguration: false) { _ in }
+        try await wait { screen.requests.last == "off" }
+        let standard = try await host.runtime.openDeviceSet().resolvedPath()
+        host.toggleShowTestingDevices()
+        HostPreferences.defaults.set(standard, forKey: HostPreferences.testingDeviceSetPath)
+        host.toggleShowTestingDevices()
+        #expect(!host.availableSimulatorDevices().contains { $0.id == id })
+        #expect(!host.shouldConnect(id))
+        #expect(try await !host.readAvailableDevices().contains { $0.id == id })
+        #expect(changes.isBusy)
+        #expect(!host.shouldConnect(id))
+        screen.deliver()
+        try await host.stop(keepingDevicesRunning: true)
+    }
+
+    @Test(.timeLimit(.minutes(1)), arguments: [false, true])
+    func aTestingSetRefreshCanBeCancelledOrSupersededWhileTheNewSetIsHeld(unresponsive: Bool) async throws {
+        let (host, previous, _, cleanUp) = try await makeHostWithListedTestingDevice()
+        defer { cleanUp() }
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        HostPreferences.defaults.set(directory.path, forKey: HostPreferences.testingDeviceSetPath)
+        let next = SimulatorDeviceIdentifier(previous.identifier, deviceSetPath: directory.path)
+        let set = host.runtime.openDeviceSet(at: directory.path) { [SimulatorDeviceRecord(listed: previous.identifier, deviceSetPath: $0)] }
+        let release = DispatchSemaphore(value: 0)
+        defer { release.signal() }
+        if unresponsive {
+            await #expect(throws: DeviceOperationFailure.noAnswer(operation: "hold the set", limit: .milliseconds(20))) {
+                try await set.channel.read("hold the set", limit: .milliseconds(20)) { release.wait() }
+            }
+            #expect(try await !host.readAvailableDevices().contains { $0.id == previous })
+            #expect(!host.availableSimulatorDevices().contains { $0.id == previous })
+            let (scans, report) = AsyncStream<Void>.makeStream()
+            host.onOwnershipChange = { _ in report.yield() }
+            release.signal()
+            for await _ in scans where host.availableSimulatorDevices().contains(where: { $0.id == next }) { break }
+        } else {
+            let holding = Task { try await set.channel.read("hold the set", limit: .seconds(30)) { release.wait() } }
+            try await waitForStates(of: set.channel, [.running])
+            let first = Task { try await host.readAvailableDevices() }
+            try await waitForStates(of: set.channel, [.running, .waiting])
+            first.cancel()
+            #expect(await first.ends(before: .now + .seconds(1)))
+
+            HostPreferences.defaults.set(previous.deviceSetPath, forKey: HostPreferences.testingDeviceSetPath)
+            let latest = Task.immediate { try await host.readAvailableDevices() }
+            #expect(await latest.ends(before: .now + .seconds(2)))
+            release.signal()
+            try await holding.value
+            await #expect(throws: CancellationError.self) { try await first.value }
+            let devices = try await latest.value
+            #expect(devices.contains { $0.id == previous })
+            #expect(!devices.contains { $0.id == next })
+        }
+        try await host.stop()
     }
 
     /// Reads, and registers with a set this test owns. A headless in-process host connects to no device and stops none.

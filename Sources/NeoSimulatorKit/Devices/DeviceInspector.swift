@@ -556,7 +556,7 @@ package struct DeviceInspectorTransport: Sendable {
         try Task.checkCancellation()
         let runner = SystemCommandRunner()
         switch command.source {
-        case .simulator(let xcode, let path): return try await runner.run(.simctl(xcodeURL: xcode, arguments: command.arguments, deviceSetPath: path, policy: command.policy))
+        case .simulator(let xcode, let path): return try await runner.run(.simctl(xcodeURL: xcode, arguments: command.arguments, deviceSet: .init(resolvedPath: path), policy: command.policy))
         case .coreDevice:
             return try await runner.run(.devicectl(arguments: command.arguments, policy: command.policy))
         case .file: throw DeviceInspectorError.invalidResponse("A file operation cannot be executed as a device command.")

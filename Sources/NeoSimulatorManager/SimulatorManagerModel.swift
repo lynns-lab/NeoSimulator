@@ -15,7 +15,7 @@ package struct SimulatorScreenRestoration: Equatable {
     package let device: SimulatorDeviceIdentifier
     package let xcodeURL: URL
     package let presentation: Presentation
-    package var deviceID: DeviceInventoryID { .simulator(udid: device.identifier, deviceSetPath: device.deviceSetPath) }
+    package var deviceID: DeviceInventoryID { .simulator(device) }
 
     package var url: URL {
         var items = [URLQueryItem(name: "udid", value: device.identifier),
@@ -37,7 +37,7 @@ package struct SimulatorScreenRestoration: Equatable {
               let xcode = items.first(where: { $0.name == "xcode" })?.value,
               let name = items.first(where: { $0.name == "presentation" })?.value,
               let presentation = Presentation(rawValue: name) else { return nil }
-        self.init(device: SimulatorDeviceIdentifier(udid, deviceSetPath: items.first(where: { $0.name == "deviceSetPath" })?.value),
+        self.init(device: SimulatorDeviceIdentifier(udid, resolvedDeviceSetPath: items.first(where: { $0.name == "deviceSetPath" })?.value),
                   xcodeURL: URL(fileURLWithPath: xcode, isDirectory: true), presentation: presentation)
     }
 }

@@ -194,8 +194,8 @@ public final class DeviceRegistry {
     private func makeModel(_ device: InventoryDevice, channel: SimulatorDeviceChannel? = nil) -> DeviceModel {
         let model = DeviceModel(inventory: device, source: source, registry: self, readsStopped: readsStopped)
         if let channel { model.follow(channel) }
-        else if case .simulator(let identifier, let path) = device.id.destination {
-            model.follow(DeviceIOHub.shared.channel(for: .device(DeviceAddress(identifier: identifier, deviceSetPath: path))))
+        else if case .simulator(let simulator) = device {
+            model.follow(DeviceIOHub.shared.channel(for: .device(simulator.address)))
         }
         entries[device.id] = Entry(model: model)
         return model

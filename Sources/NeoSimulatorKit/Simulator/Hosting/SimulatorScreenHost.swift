@@ -20,8 +20,8 @@ package final class SimulatorScreenHost {
     package var onClose: ((SimulatorDeviceIdentifier, DeviceLifetimeChoice?, Task<Void, any Error>) -> Void)?
     package var onError: ((Error) -> Void)?
     package var onChange: (() -> Void)?
-    package var onRestart: ((SimulatorDeviceIdentifier, Bool) -> Void)?
-    package var onShutDown: ((SimulatorDeviceIdentifier) -> Void)?
+    var onRestart: ((any DevicePresentation, Bool) -> Void)?
+    var onShutDown: ((any DevicePresentation) -> Void)?
     package var onOwnershipChange: ((Bool) throws -> Void)?
     package var onNoScreens: (() -> Void)?
     package var onConflict: ((String, (any Error)?) -> Void)?
@@ -32,31 +32,46 @@ package final class SimulatorScreenHost {
     package var registrationDeviceIdentifiers: [SimulatorDeviceIdentifier] {
         ownedDeviceIdentifiers.union(closingShutdowns.keys).union(releasingDevices).sorted()
     }
-    package var presentations: [any DevicePresentation] { Array(sessions.values) }
+    package var presentations: [any DevicePresentation] { sessions.values.map(\.controller) }
     package var hasPresentations: Bool { !sessions.isEmpty || !connections.isEmpty }
     private var releasingDevices: Set<SimulatorDeviceIdentifier> = []
     private var registrationErrorReported = false
     package private(set) var isTerminating = false
     private var recordingTerminationErrors: [Error] = []
-    private var notificationToken: UInt64?
-    private var observationRemovals: [Task<Void, Never>] = []
-    private var healthFollowers: [DeviceSetAddress: Task<Void, Never>] = [:]
+    private var observationRemovals: [UUID: Task<Void, Never>] = [:]
+    private var healthFollowers: [DeviceSetLocation: Task<Void, Never>] = [:]
     private var isStarted = false
-    private var rescanning: Task<Void, Never>?
-    /// Whether another rescan was requested, and whether any request came from the testing devices' visibility changing.
-    private var rescanRequest: Bool?
     private var testingSet: SimulatorDeviceSet?
-    private var testingNotificationToken: UInt64?
-    private var testingSetWatcher: DispatchSourceFileSystemObject?
-    private var isOpeningTestingSet = false
-    private var testingSetNeedsOpening = false
-    private var sessions: [SimulatorDeviceIdentifier: any DevicePresentation] = [:]
+    private var testingVisibilityRevision = 0
+    // Closing a screen can be followed by a separate SDK shutdown. Keep the original set accessible
+    // for the context's lifetime, even after it no longer needs notifications for that set.
+    private struct HostedSet {
+        let set: SimulatorDeviceSet
+        var observation: (token: UInt64, changes: AsyncStream<Void>.Continuation, task: Task<Void, Never>)?
+    }
+    private var hostedSets: [DeviceSetLocation: HostedSet] = [:]
+    private var testingSetWatcher: (path: String, source: DispatchSourceFileSystemObject)?
+    private var registering: (location: DeviceSetLocation, task: Task<Void, any Error>)?
+    private lazy var testingSelection = CoalescedRead<Void>("resolve the testing device set") { [weak self] in
+        guard let self, !stopped, !isTerminating else { return }
+        await resolveTestingSet()
+    }
+    private var unresponsiveSet: SimulatorDeviceSet?
+    /// A managed restart belongs to the window that was prepared for it. Hiding or closing the window
+    /// ends that wait, even if the guest is still restarting when the next window opens.
+    @MainActor private final class HostedPresentation {
+        let controller: any DevicePresentation
+        var isRestarting = false
+        var needsReconnect = false
+        var connectedController: (any DevicePresentation)? { needsReconnect ? nil : controller }
+
+        init(_ controller: any DevicePresentation) { self.controller = controller }
+    }
+    private var sessions: [SimulatorDeviceIdentifier: HostedPresentation] = [:]
     private var connections: [SimulatorDeviceIdentifier: Task<Void, Never>] = [:]
     private var stateWaits: [SimulatorDeviceIdentifier: [UUID: (task: Task<SimulatorDeviceRecord?, any Error>, cancelsOnRelease: Bool)]] = [:]
     private var bootOperations: [SimulatorDeviceIdentifier: DeviceTools] = [:]
     private var restarting: [SimulatorDeviceIdentifier: Task<Void, Never>] = [:]
-    private var awaitingReconnect: [SimulatorDeviceIdentifier: any DevicePresentation] = [:]
-    private var presentationRestarts: Set<SimulatorDeviceIdentifier> = []
     private var suppressed: Set<SimulatorDeviceIdentifier> = []
     private var closingShutdowns: [SimulatorDeviceIdentifier: Task<Void, Never>] = [:]
     private var disconnectedSessions: [DeviceSession] = []
@@ -70,7 +85,7 @@ package final class SimulatorScreenHost {
     /// Where this host's sessions find their devices' state.
     package let deviceRegistry: DeviceRegistry
     private lazy var pasteboardSync: PasteboardSync = suppliedPasteboardSync ?? PasteboardSync { [weak self] in
-        self?.sessions.values.map(\.session) ?? []
+        self?.sessions.values.map(\.controller.session) ?? []
     }
     package var pasteboardSynchronization: PasteboardSync { pasteboardSync }
     private var touchIndicatorObservation: DefaultsObservation?
@@ -110,7 +125,7 @@ package final class SimulatorScreenHost {
         conflicts.onConflict = { [weak self] in self?.handleHostConflict() }
     }
 
-    package func presentation(for identifier: SimulatorDeviceIdentifier) -> (any DevicePresentation)? { sessions[identifier] }
+    package func presentation(for identifier: SimulatorDeviceIdentifier) -> (any DevicePresentation)? { sessions[identifier]?.controller }
     package func hasUnfinishedCleanup(for identifier: SimulatorDeviceIdentifier) -> Bool {
         disconnectedSessions.contains { $0.device.id == identifier }
             || (sessions[identifier] == nil && externalDisplayQueues[identifier] != nil)
@@ -118,7 +133,7 @@ package final class SimulatorScreenHost {
     package func adopt(_ identifier: SimulatorDeviceIdentifier) { ownedDeviceIdentifiers.insert(identifier) }
     package func creationCatalog() async throws -> SimulatorCatalog { try await deviceSet.readCatalog() }
     package func refreshLocationSelection(for identifier: SimulatorDeviceIdentifier) throws {
-        try sessions[identifier]?.session.refreshLocationSelection()
+        try sessions[identifier]?.controller.session.refreshLocationSelection()
     }
 
     package func start(attachingBootedDevices: Bool = true) async throws {
@@ -132,23 +147,25 @@ package final class SimulatorScreenHost {
                 self?.applyTestingDeviceVisibility()
             }
             rescanWhenAnsweringAgain(deviceSet)
-            let token = try await deviceSet.observe { [weak self] in self?.rescan() }
-            guard !stopped else {
-                observationRemovals.append(deviceSet.stopObserving(token))
-                return
-            }
-            notificationToken = token
-            await openTestingSet()
-            let devices = try await readDevices()
+            try await observe(deviceSet)
+            guard !stopped else { return }
+            try await refreshTestingSelection()
+            try await refreshDevices()
             guard !stopped else { return }
             if !attachingBootedDevices {
-                suppressed.formUnion(devices.filter { $0.simulatorState == .booted }.map(\.identity))
+                suppressed.formUnion(listedDevices.filter { $0.simulatorState == .booted }.map(\.identity))
             }
             // Until here a rescan could attach a device that this start leaves alone.
             isStarted = true
             // Until here asking for a rescan did nothing, also for a set that answered again meanwhile.
-            if testingSetNeedsOpening { rescan() }
-            if !isManaged && !isInProcess { try await scanDevices() }
+            if unresponsiveSet != nil {
+                requestTestingSelection()
+                rescan(deviceSet)
+            }
+            if !isManaged && !isInProcess {
+                try await scanDevices(in: deviceSet)
+                if let testingSet, showsTestingDevices { await performRescan(in: testingSet) }
+            }
         } catch {
             shutdown()
             throw error
@@ -156,18 +173,21 @@ package final class SimulatorScreenHost {
     }
 
     package func releaseDevice(_ identifier: SimulatorDeviceIdentifier) async throws {
-        var holdsDevice = ownedDeviceIdentifiers.contains(identifier) || sessions[identifier] != nil
+        let holdsDevice = ownedDeviceIdentifiers.contains(identifier) || sessions[identifier] != nil
             || connections[identifier] != nil || closingShutdowns[identifier] != nil
             || disconnectedSessions.contains(where: { $0.device.id == identifier })
-        if !holdsDevice, externalDisplayQueues[identifier] != nil {
-            holdsDevice = await isRunning(identifier.identifier, deviceSetPath: identifier.deviceSetPath)
-        }
-        guard holdsDevice else { return }
+        guard holdsDevice || externalDisplayQueues[identifier] != nil else { return }
         guard !releasingDevices.contains(identifier) else {
             throw SimulatorError.operation("This simulator is already being handed over.")
         }
         releasingDevices.insert(identifier)
-        defer { releasingDevices.remove(identifier) }
+        defer {
+            releasingDevices.remove(identifier)
+            retireUnusedTestingSets()
+        }
+        // A later handoff can still owe the display's power-off after the old context stopped
+        // observing its device set. The queue itself tells us when that work is done.
+        guard holdsDevice else { return try await finishExternalDisplayChanges(for: identifier) }
         suppressed.insert(identifier)
         let connection = connections[identifier]
         let restart = restarting[identifier]
@@ -180,7 +200,7 @@ package final class SimulatorScreenHost {
         await connection?.value
         await restart?.value
         await closing?.value
-        if let controller = sessions[identifier] {
+        if let controller = sessions[identifier]?.controller {
             do {
                 if let recording = try await controller.session.activeRecording() {
                     try await recording.finish()
@@ -191,18 +211,10 @@ package final class SimulatorScreenHost {
             sessions.removeValue(forKey: identifier)
             disconnectedSessions.append(controller.session)
         }
-        awaitingReconnect.removeValue(forKey: identifier)
-        presentationRestarts.remove(identifier)
         // Like an unfinished external display, input that was not removed keeps the device for another release.
         let inputFailures = await finishDisconnectedInput(of: identifier)
         guard inputFailures.isEmpty else { throw SimulatorError.operation(inputFailures.joined(separator: "\n")) }
-        if let changes = externalDisplayQueues[identifier]?.changes {
-            let deadline = ContinuousClock.now + .seconds(HostPreferences.defaults.double(forKey: HostPreferences.terminationTimeout))
-            guard await changes.idle(before: deadline) else {
-                throw SimulatorError.operation("The simulator's external displays did not finish disconnecting.")
-            }
-            externalDisplayQueues.removeValue(forKey: identifier)
-        }
+        try await finishExternalDisplayChanges(for: identifier)
         ownedDeviceIdentifiers.remove(identifier)
         releasingDevices.remove(identifier)
         do { if isManaged { try onOwnershipChange?(false) } }
@@ -214,6 +226,7 @@ package final class SimulatorScreenHost {
 
     private func updateOwnership(testingVisibilityChanged: Bool = false) {
         guard !stopped else { return }
+        retireUnusedTestingSets()
         do { try onOwnershipChange?(testingVisibilityChanged) }
         catch {
             if !registrationErrorReported {
@@ -223,63 +236,118 @@ package final class SimulatorScreenHost {
         }
     }
 
-    /// What the shown device sets last reported. This waits for nothing, also while a set's call is held.
-    package func availableSimulatorDevices() -> [SimulatorDeviceSnapshot] {
+    /// Choose the visible sets after the last suspension. A slower refresh can finish after a newer selection.
+    private var listedDevices: [SimulatorDeviceRecord] {
         var devices = deviceSet.devices
         if showsTestingDevices, let testingSet { devices += testingSet.devices }
-        return devices.filter(Self.isSupported).map(SimulatorDeviceSnapshot.init)
+        return devices.filter(Self.isSupported)
+    }
+
+    /// What the shown device sets last reported. This waits for nothing, also while a set's call is held.
+    package func availableSimulatorDevices() -> [SimulatorDeviceSnapshot] {
+        listedDevices.map(SimulatorDeviceSnapshot.init)
     }
 
     /// What the shown device sets report now.
     package func readAvailableDevices() async throws -> [SimulatorDeviceSnapshot] {
-        try await readDevices().map(SimulatorDeviceSnapshot.init)
+        try await refreshDevices(reloadingTestingSet: true)
+        return availableSimulatorDevices()
     }
 
     package func hasVisibleWindow(forDevice identifier: SimulatorDeviceIdentifier) -> Bool {
-        sessions[identifier]?.isVisible == true
+        sessions[identifier]?.controller.isVisible == true
     }
 
     private static func isSupported(_ device: SimulatorDeviceRecord) -> Bool {
         device.family != .unknown
     }
 
-    /// Reads supported product families from the shown device sets. A testing set that cannot be read keeps what it last
-    /// reported, since it should not stop the default set's devices from opening.
-    private func readDevices() async throws -> [SimulatorDeviceRecord] {
+    private func refreshDevices(reloadingTestingSet: Bool = false) async throws {
         async let defaultDevices = deviceSet.refresh()
-        var testingDevices: [SimulatorDeviceRecord] = []
-        if showsTestingDevices, let testingSet {
-            do { testingDevices = try await testingSet.refresh() }
-            catch is CancellationError { throw CancellationError() }
-            catch {
-                hostLog("Could not read the parallel testing device set: \(error.localizedDescription)")
-                testingDevices = testingSet.devices
-            }
+        if reloadingTestingSet, showsTestingDevices { try await refreshTestingSelection() }
+        var refreshed = showsTestingDevices ? testingSet : nil
+        if let refreshed { try await refreshTestingDevices(in: refreshed) }
+        _ = try await defaultDevices
+        // A replacement may still be registering or waiting for its first list of devices.
+        while showsTestingDevices {
+            try await finishTestingRegistration()
+            guard let testingSet, refreshed !== testingSet else { break }
+            try await refreshTestingDevices(in: testingSet)
+            refreshed = testingSet
         }
-        let devices = try await defaultDevices
-        // Hiding the testing devices during these reads closed their windows, which what the reads found must not reopen.
-        return (showsTestingDevices ? devices + testingDevices : devices).filter(Self.isSupported)
+    }
+
+    /// A testing set that cannot be read keeps what it last reported. The default set remains usable.
+    private func refreshTestingDevices(in set: SimulatorDeviceSet) async throws {
+        do { try await set.refresh() }
+        catch is CancellationError { throw CancellationError() }
+        catch { hostLog("Could not read the parallel testing device set: \(error.localizedDescription)") }
+    }
+
+    private func knownSet(for id: SimulatorDeviceIdentifier) -> SimulatorDeviceSet? {
+        id.deviceSetPath == nil ? deviceSet : hostedSets[id.deviceSet]?.set
+    }
+
+    /// A guest operation can outlive its presentation and the catalog that selected it.
+    struct SelectedDevice {
+        let id: SimulatorDeviceIdentifier
+        fileprivate let set: SimulatorDeviceSet
+    }
+
+    private func shownDevice(_ id: SimulatorDeviceIdentifier) -> SelectedDevice? {
+        guard id.deviceSetPath != nil else { return SelectedDevice(id: id, set: deviceSet) }
+        guard showsTestingDevices, let set = knownSet(for: id),
+              set === testingSet || ownedDeviceIdentifiers.contains(id) || sessions[id] != nil else { return nil }
+        return SelectedDevice(id: id, set: set)
+    }
+
+    /// A manager can select a guest from a newer catalog without first asking this host to reload its list.
+    private func selectDevice(_ id: SimulatorDeviceIdentifier) async throws -> SelectedDevice? {
+        if let selected = shownDevice(id) { return selected }
+        guard showsTestingDevices else { return nil }
+        try await refreshTestingSelection()
+        return shownDevice(id)
     }
 
     /// Reads a device from its own set, so that opening it depends on no other set. A testing device hidden meanwhile is
     /// not there to open.
     package func readDevice(_ identifier: SimulatorDeviceIdentifier) async throws -> SimulatorDeviceRecord? {
-        var isShown: Bool { identifier.deviceSetPath == nil || showsTestingDevices }
-        guard isShown else { return nil }
-        let set = identifier.deviceSetPath == nil ? deviceSet : testingSet
-        let device = try await set?.refresh().first { $0.identity == identifier && Self.isSupported($0) }
-        return isShown ? device : nil
+        guard let selected = try await selectDevice(identifier) else { return nil }
+        let device = try await readDevice(selected)
+        return shownDevice(identifier) != nil ? device : nil
+    }
+
+    private func readDevice(_ selected: SelectedDevice) async throws -> SimulatorDeviceRecord? {
+        guard selected.id.deviceSetPath == nil || showsTestingDevices else { return nil }
+        let record = try await selected.set.refresh().first { $0.identity == selected.id && Self.isSupported($0) }
+        return selected.id.deviceSetPath == nil || showsTestingDevices ? record : nil
+    }
+
+    func guestState(for id: SimulatorDeviceIdentifier, shuttingDown: Bool = false) async throws
+        -> (SelectedDevice, SimulatorDeviceState) {
+        let selected = if shuttingDown, let set = knownSet(for: id) {
+            SelectedDevice(id: id, set: set)
+        } else {
+            try await selectDevice(id)
+        }
+        guard let selected, let device = try await readDevice(selected) else {
+            throw SimulatorError.operation("The selected simulator is no longer available.")
+        }
+        return (selected, device.simulatorState)
     }
 
     package func waitForDevice(_ identifier: SimulatorDeviceIdentifier, until predicate: @escaping (SimulatorDeviceRecord) -> Bool,
-                               deadline: ContinuousClock.Instant) async throws -> SimulatorDeviceRecord? {
-        try await waitForDevice(identifier, until: predicate, deadline: deadline, cancelsOnRelease: false)
+                               deadline: ContinuousClock.Instant, cancelsOnRelease: Bool = false) async throws -> SimulatorDeviceRecord? {
+        guard let selected = try await selectDevice(identifier) else { return nil }
+        return try await waitForDevice(selected, until: predicate, deadline: deadline, cancelsOnRelease: cancelsOnRelease)
     }
 
-    private func waitForDevice(_ identifier: SimulatorDeviceIdentifier, until predicate: @escaping (SimulatorDeviceRecord) -> Bool,
-                               deadline: ContinuousClock.Instant, cancelsOnRelease: Bool) async throws -> SimulatorDeviceRecord? {
+    func waitForDevice(_ selected: SelectedDevice, until predicate: @escaping (SimulatorDeviceRecord) -> Bool,
+                       deadline: ContinuousClock.Instant, cancelsOnRelease: Bool = false) async throws -> SimulatorDeviceRecord? {
+        let identifier = selected.id
+        let set = selected.set
         var isShown: Bool { identifier.deviceSetPath == nil || showsTestingDevices }
-        guard isShown, let set = identifier.deviceSetPath == nil ? deviceSet : testingSet else { return nil }
+        guard isShown else { return nil }
         let id = UUID()
         let task = Task { try await set.waitForDevice(identifier.identifier, until: predicate, deadline: deadline) }
         stateWaits[identifier, default: [:]][id] = (task, cancelsOnRelease)
@@ -310,13 +378,13 @@ package final class SimulatorScreenHost {
     package func toggleShowDeviceBezels() {
         let shows = !HostPreferences.defaults.showsDeviceBezels
         HostPreferences.defaults.set(shows, forKey: HostPreferences.showChrome)
-        for controller in sessions.values { controller.setDeviceBezelVisible(shows) }
+        for item in sessions.values { item.controller.setDeviceBezelVisible(shows) }
     }
 
     // MARK: Parallel testing devices
 
     package var showsTestingDevices: Bool { HostPreferences.defaults.bool(forKey: HostPreferences.showTestingDevices) }
-    package var isObservingTestingSet: Bool { testingNotificationToken != nil }
+    package var isObservingTestingSet: Bool { testingSet != nil }
 
     /// Debug ▸ Show Parallel Testing Devices. Hiding closes the testing
     /// devices' windows without shutting the devices down.
@@ -326,83 +394,224 @@ package final class SimulatorScreenHost {
 
     private func applyTestingDeviceVisibility() {
         guard !stopped, !isTerminating else { return }
+        testingVisibilityRevision &+= 1
         if showsTestingDevices {
             // Reattach every booted testing device, including previously closed windows.
-            if let testingSet { suppressed.subtract(testingSet.devices.map(\.identity)) }
+            suppressed = suppressed.filter { $0.deviceSetPath == nil }
+            requestTestingSelection()
         } else {
             for identifier in stateWaits.keys where identifier.deviceSetPath != nil { cancelStateWaits(for: identifier) }
             let hadDeviceWindows = !sessions.isEmpty
-            if let testingSet { ownedDeviceIdentifiers.subtract(testingSet.devices.map(\.identity)) }
+            ownedDeviceIdentifiers = ownedDeviceIdentifiers.filter { $0.deviceSetPath == nil }
             // A restart keeps running without its window.
-            for (identifier, controller) in sessions where controller.session.tools.deviceSetPath != nil {
-                sessions.removeValue(forKey: identifier)
-                awaitingReconnect.removeValue(forKey: identifier)
-                ownedDeviceIdentifiers.remove(identifier)
-                controller.invalidate()
+            for identifier in sessions.keys where identifier.deviceSetPath != nil {
+                sessions.removeValue(forKey: identifier)?.controller.invalidate()
             }
-            // The rescan below stops these too, but only once its read returns, which can be after they open a window.
-            for (identifier, connection) in connections where identifier.deviceSetPath != nil { connection.cancel() }
+            cancelRegistration()
+            testingSetWatcher?.source.cancel()
+            testingSetWatcher = nil
+            selectTestingSet(nil)
             if hadDeviceWindows && sessions.isEmpty { onNoScreens?() }
         }
-        rescan(testingVisibilityChanged: true)
+        updateOwnership(testingVisibilityChanged: true)
+        if !isHeadless { onChange?() }
     }
 
-    /// Opens TestingDeviceSetPath or ~/Library/Developer/XCTestDevices if it exists.
-    /// Waits for Xcode to create a missing set.
-    private func openTestingSet() async {
-        guard !stopped, testingSet == nil, !isOpeningTestingSet else { return }
-        isOpeningTestingSet = true
-        testingSetNeedsOpening = false
-        defer { isOpeningTestingSet = false }
-        let path = HostPreferences.defaults.string(forKey: HostPreferences.testingDeviceSetPath)
-            .map { NSString(string: $0).expandingTildeInPath }
-            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Developer/XCTestDevices").path
-        let url = URL(fileURLWithPath: path).standardizedFileURL
-        var asked = deviceSet
+    /// A closed guest can still be powering off its display. The standalone host also needs to see the
+    /// end of a boot before a guest whose window was closed can open automatically again.
+    private var trackedDevices: Set<SimulatorDeviceIdentifier> {
+        var tracked = ownedDeviceIdentifiers.union(sessions.keys).union(pendingDeviceIdentifiers).union(closingShutdowns.keys)
+        if !isManaged && !isInProcess { tracked.formUnion(suppressed) }
+        for (id, queue) in externalDisplayQueues where queue.changes.isBusy { tracked.insert(id) }
+        return tracked
+    }
+
+    private func retireUnusedTestingSets() {
+        guard !isTerminating else { return }
+        let previous = hostedSets.values.filter { $0.observation != nil && $0.set !== deviceSet && $0.set !== testingSet }
+        guard !previous.isEmpty else { return }
+        let retained = Set(trackedDevices.map(\.deviceSet))
+        for entry in previous where !retained.contains(entry.set.address.location) {
+            stopObservingSet(at: entry.set.address.location)
+        }
+    }
+
+    private func cancelUnshownConnections() {
+        for (id, task) in connections where shownDevice(id) == nil { task.cancel() }
+        connectionFailures = connectionFailures.filter { shownDevice($0.key) != nil }
+    }
+
+    private func stopObservingSet(at location: DeviceSetLocation) {
+        guard let entry = hostedSets[location], let observation = entry.observation else { return }
+        hostedSets[location]?.observation = nil
+        observation.changes.finish()
+        observation.task.cancel()
+        removeObservation(observation.token, from: entry.set)
+        healthFollowers.removeValue(forKey: location)?.cancel()
+    }
+
+    private func removeObservation(_ token: UInt64, from set: SimulatorDeviceSet) {
+        let removal = set.stopObserving(token)
+        let id = UUID()
+        observationRemovals[id] = Task { [weak self] in
+            for await _ in removal {}
+            self?.observationRemovals[id] = nil
+        }
+    }
+
+    /// Each set has its own scan and one pending update. A held worker never blocks another set's notifications.
+    private func observe(_ set: SimulatorDeviceSet) async throws {
+        let (updates, changes) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        let token = try await set.observe { changes.yield() }
+        guard !stopped, !isTerminating, !Task.isCancelled else {
+            removeObservation(token, from: set)
+            return
+        }
+        let task = Task { [weak self] in
+            for await _ in updates {
+                guard let self, !stopped, !isTerminating else { return }
+                if isStarted { await performRescan(in: set) }
+            }
+        }
+        hostedSets[set.address.location] = HostedSet(set: set, observation: (token, changes, task))
+    }
+
+    private func requestTestingSelection() {
+        Task { [weak self] in
+            guard let self, !stopped, !isTerminating, showsTestingDevices else { return }
+            do {
+                try await refreshTestingSelection()
+                if let testingSet { rescan(testingSet) }
+            } catch is CancellationError {}
+            catch { report(error) }
+        }
+    }
+
+    /// Coalesce the directory lookup, not a native subscription that can wait on a different worker.
+    private func refreshTestingSelection() async throws {
+        try await testingSelection.refresh()
+        try await finishTestingRegistration()
+    }
+
+    private func finishTestingRegistration() async throws {
+        while let registering {
+            try await CoreDeviceRuntime.preparedValue(of: registering.task)
+            guard !stopped, !isTerminating else { throw CancellationError() }
+            // A replacement cancelled this registration. Join the selection that replaced it.
+            if registering.task.isCancelled { try await testingSelection.refresh() }
+        }
+    }
+
+    private func selectTestingSet(_ set: SimulatorDeviceSet?) {
+        let previous = testingSet
+        testingSet = set
+        cancelUnshownConnections()
+        guard previous !== set else { return }
+        retireUnusedTestingSets()
+        if let previous { rescan(previous) }
+        rescan(set ?? deviceSet)
+    }
+
+    private func cancelRegistration() {
+        guard let registering else { return }
+        registering.task.cancel()
+        self.registering = nil
+        healthFollowers.removeValue(forKey: registering.location)?.cancel()
+    }
+
+    private func resolveTestingSet() async {
+        let revision = testingVisibilityRevision
         do {
-            guard url != URL(fileURLWithPath: try await deviceSet.resolvedPath()).standardizedFileURL else {
+            // Resolve this at startup even if testing devices are hidden. Showing them later must not
+            // have to wait for a busy default set to report its path.
+            let standard = try await deviceSet.resolvedPath()
+            guard showsTestingDevices, revision == testingVisibilityRevision else { return }
+            let customPath = HostPreferences.defaults.string(forKey: HostPreferences.testingDeviceSetPath)
+            let (directory, exists) = try await performBlockingIO { () -> (String?, Bool) in
+                guard let path = SimulatorDeviceSets.testingPath(showTesting: true, customPath: customPath,
+                                                                defaultSetPath: standard) else { return (nil, false) }
+                return (path, FileManager.default.fileExists(atPath: path))
+            }
+            // Hiding and showing the devices again supersedes any lookup started while they were visible.
+            guard !stopped, !isTerminating, revision == testingVisibilityRevision else { return }
+            if exists, let registering, directory == registering.location.path { return }
+            cancelRegistration()
+            if let retry = unresponsiveSet {
+                unresponsiveSet = nil
+                if retry !== deviceSet { healthFollowers.removeValue(forKey: retry.address.location)?.cancel() }
+            }
+            if let watcher = testingSetWatcher {
+                if !exists, directory == watcher.path { return }
+                watcher.source.cancel()
+                testingSetWatcher = nil
+            }
+            guard let path = directory else {
+                selectTestingSet(nil)
                 hostLog("TestingDeviceSetPath names the default device set; parallel testing devices are not shown")
                 return
             }
-            guard !stopped else { return }
-            guard FileManager.default.fileExists(atPath: url.path) else {
-                watchForTestingSet(at: url)
+            guard exists else {
+                selectTestingSet(nil)
+                try await watchForTestingSet(at: URL(fileURLWithPath: path, isDirectory: true))
                 return
             }
-            testingSetWatcher?.cancel()
-            testingSetWatcher = nil
-            let set = runtime.openDeviceSet(at: url.path)
-            asked = set
-            rescanWhenAnsweringAgain(set)
-            let token = try await set.observe { [weak self] in self?.rescan() }
-            guard !stopped else {
-                observationRemovals.append(set.stopObserving(token))
+            let location = DeviceSetLocation(resolvedPath: path)
+            if let entry = hostedSets[location], entry.observation != nil {
+                if testingSet !== entry.set { selectTestingSet(entry.set) }
                 return
             }
-            testingNotificationToken = token
-            testingSet = set
+            selectTestingSet(nil)
+            registering = (location, Task { await registerTestingSet(at: location) })
         } catch is CancellationError {
         } catch {
-            hostLog("Could not open the parallel testing device set: \(error.localizedDescription)")
-            // A call that held its worker is no reason to give the set up. The rescan once it returns tries again.
-            guard error is DeviceOperationFailure else { return }
-            testingSetNeedsOpening = true
-            // The call can return before its failure gets here, and then that rescan has already been and gone.
-            if await asked.channel.currentHealth == .ready { rescan() }
+            await registrationFailed(error, for: deviceSet)
+        }
+    }
+
+    private func registerTestingSet(at location: DeviceSetLocation) async {
+        defer { if !Task.isCancelled { registering = nil } }
+        var registeringSet: SimulatorDeviceSet?
+        do {
+            try Task.checkCancellation()
+            let set = try await SimulatorDeviceSet.load(xcodeURL: runtime.xcodeURL, location: location)
+            guard !Task.isCancelled, !stopped, !isTerminating else { return }
+            registeringSet = set
+            rescanWhenAnsweringAgain(set)
+            try await observe(set)
+            guard !Task.isCancelled, !stopped, !isTerminating else { return }
+            selectTestingSet(set)
+        } catch is CancellationError {
+        } catch {
+            if !Task.isCancelled { await registrationFailed(error, for: registeringSet) }
+        }
+    }
+
+    private func registrationFailed(_ error: any Error, for set: SimulatorDeviceSet?) async {
+        hostLog("Could not open the parallel testing device set: \(error.localizedDescription)")
+        guard let set else { return }
+        guard error is DeviceOperationFailure else {
+            if set !== deviceSet { healthFollowers.removeValue(forKey: set.address.location)?.cancel() }
+            return
+        }
+        unresponsiveSet = set
+        // The call can return before its failure gets here, after the channel has already announced recovery.
+        if isStarted, await set.channel.currentHealth == .ready, unresponsiveSet === set {
+            requestTestingSelection()
         }
     }
 
     /// A set that answers again may have changed while its call was held, without a rescan being able to see that. A
     /// request that outlived its deadline has ended by then, so nothing else follows its call: this has to be in place first.
     private func rescanWhenAnsweringAgain(_ set: SimulatorDeviceSet) {
-        guard healthFollowers[set.address] == nil else { return }
-        healthFollowers[set.address] = Task { [weak self] in
+        guard healthFollowers[set.address.location] == nil else { return }
+        healthFollowers[set.address.location] = Task { [weak self] in
             var wasHeld = false
             for await health in set.healthChanges() {
                 if case .unresponsive = health { wasHeld = true }
                 else if wasHeld {
                     wasHeld = false
-                    self?.rescan()
+                    if self?.unresponsiveSet === set { self?.requestTestingSelection() }
+                    self?.rescan(set)
                 }
             }
         }
@@ -410,20 +619,23 @@ package final class SimulatorScreenHost {
 
     /// Watches the set's nearest existing ancestor, moving down as Xcode
     /// creates the directories, until the set exists.
-    private func watchForTestingSet(at url: URL) {
-        func nearestAncestor() -> URL {
+    private func watchForTestingSet(at url: URL) async throws {
+        @Sendable func nearestAncestor() -> URL {
             var ancestor = url.deletingLastPathComponent()
             while !FileManager.default.fileExists(atPath: ancestor.path), ancestor.path != "/" {
                 ancestor.deleteLastPathComponent()
             }
             return ancestor
         }
-        let ancestor = nearestAncestor()
-        testingSetWatcher?.cancel()
-        testingSetWatcher = nil
-        let descriptor = open(ancestor.path, O_EVTONLY)
-        guard descriptor >= 0 else {
-            hostLog("Cannot watch \(ancestor.path) for the parallel testing device set")
+        let revision = testingVisibilityRevision
+        let (ancestor, descriptor) = try await performBlockingIO {
+            let ancestor = nearestAncestor()
+            let descriptor = open(ancestor.path, O_EVTONLY)
+            guard descriptor >= 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
+            return (ancestor, descriptor)
+        }
+        guard !stopped, !isTerminating, showsTestingDevices, testingVisibilityRevision == revision else {
+            close(descriptor)
             return
         }
         let watcher = DispatchSource.makeFileSystemObjectSource(fileDescriptor: descriptor, eventMask: .write,
@@ -432,24 +644,24 @@ package final class SimulatorScreenHost {
             MainActor.assumeIsolated { self?.testingSetDirectoryChanged() }
         }
         watcher.setCancelHandler { close(descriptor) }
-        testingSetWatcher = watcher
+        testingSetWatcher = (url.path, watcher)
         watcher.resume()
         // A directory created before the watcher started sends no event.
-        if FileManager.default.fileExists(atPath: url.path) || nearestAncestor() != ancestor {
-            testingSetDirectoryChanged()
+        let moved = try await performBlockingIO {
+            FileManager.default.fileExists(atPath: url.path) || nearestAncestor() != ancestor
         }
+        if moved { testingSetDirectoryChanged() }
     }
 
     private func testingSetDirectoryChanged() {
-        guard testingSet == nil else { return }
-        Task { [weak self] in
-            await self?.openTestingSet()
-            if self?.testingSet != nil { self?.rescan() }
-        }
+        guard let watcher = testingSetWatcher else { return }
+        watcher.source.cancel()
+        testingSetWatcher = nil
+        requestTestingSelection()
     }
 
     package func didSelectDevice(_ identifier: SimulatorDeviceIdentifier) {
-        sessions[identifier]?.session.updatePasteboardSync()
+        sessions[identifier]?.controller.session.updatePasteboardSync()
     }
 
     package func openSimulator(withIdentifier identifier: SimulatorDeviceIdentifier) async throws {
@@ -460,7 +672,7 @@ package final class SimulatorScreenHost {
         let preservesPresentation = sessions[identifier] != nil || openingDevices.contains(identifier)
         return try await withScreenOpenCleanup(preservingExisting: preservesPresentation, operation: {
             try await self.openSimulatorLocally(withIdentifier: identifier, bootIfNeeded: bootIfNeeded, presents: false)
-            guard let controller = self.sessions[identifier] else { throw CancellationError() }
+            guard let controller = self.sessions[identifier]?.controller else { throw CancellationError() }
             return controller
         }, cleanup: { try await self.releaseDevice(identifier) })
     }
@@ -478,7 +690,7 @@ package final class SimulatorScreenHost {
         cancelStateWaits(for: identifier, openingsOnly: true)
     }
 
-    package func releasePresentation(for identifier: SimulatorDeviceIdentifier) async throws {
+    func releasePresentation(for identifier: SimulatorDeviceIdentifier) async throws {
         try await releaseDevice(identifier)
         onChange?()
     }
@@ -487,42 +699,42 @@ package final class SimulatorScreenHost {
         await connections[identifier]?.value
         try Task.checkCancellation()
         guard !stopped, !isTerminating else { throw CancellationError() }
-        guard let controller = sessions[identifier] else { return }
-        guard !presentationRestarts.contains(identifier),
-              awaitingReconnect[identifier] != nil || controller.session.reserve() else {
+        guard let screen = sessions[identifier] else { return }
+        let controller = screen.controller
+        guard !screen.isRestarting, screen.needsReconnect || controller.session.reserve() else {
             throw SimulatorError.operation("This simulator already has an operation in progress.")
         }
-        presentationRestarts.insert(identifier)
+        screen.isRestarting = true
         do {
             if let recording = try await controller.session.activeRecording() {
                 try await recording.finish()
                 try await recording.waitUntilFinished()
             }
-            awaitingReconnect[identifier] = controller
+            guard sessions[identifier] === screen else { return }
+            screen.needsReconnect = true
             await controller.prepareForRestart()
         } catch {
-            presentationRestarts.remove(identifier)
+            screen.isRestarting = false
             controller.session.release()
             throw error
         }
     }
 
     package func finishPresentationRestart(for identifier: SimulatorDeviceIdentifier) async throws {
-        guard presentationRestarts.contains(identifier) else { return }
-        defer { presentationRestarts.remove(identifier) }
+        guard let screen = sessions[identifier], screen.isRestarting else { return }
         let deadline = ContinuousClock.now + .seconds(120)
         do {
             let state = try await waitForOpeningState(identifier, deadline: deadline)?.simulatorState
-            guard !stopped, !isTerminating else { throw CancellationError() }
+            guard !stopped, !isTerminating, sessions[identifier] === screen else { throw CancellationError() }
             guard state == .booted else {
                 throw SimulatorError.operation("The simulator is not running, so its display could not reconnect.")
             }
         } catch {
-            presentationRestarts.remove(identifier)
-            await performRescan(testingVisibilityChanged: false)
+            screen.isRestarting = false
+            await rescanAfterOperation(on: identifier)
             throw error
         }
-        presentationRestarts.remove(identifier)
+        screen.isRestarting = false
         try await openSimulatorLocally(withIdentifier: identifier, bootIfNeeded: false, presents: false)
     }
 
@@ -534,7 +746,10 @@ package final class SimulatorScreenHost {
         }
         let preservesConnection = sessions[identifier] != nil || openingDevices.contains(identifier)
         openingDevices.insert(identifier)
-        defer { openingDevices.remove(identifier) }
+        defer {
+            openingDevices.remove(identifier)
+            retireUnusedTestingSets()
+        }
         // A restart boots the device itself, and a closed window shuts it
         // down; opening waits for either instead of acting on the device meanwhile.
         while let pending = restarting[identifier] ?? closingShutdowns[identifier] { await pending.value }
@@ -572,7 +787,7 @@ package final class SimulatorScreenHost {
             }
             return
         }
-        while sessions[identifier] == nil || awaitingReconnect[identifier] != nil {
+        while sessions[identifier]?.connectedController == nil {
             try Task.checkCancellation()
             guard !stopped, !isTerminating, !releasingDevices.contains(identifier),
                   !(isManaged || isInProcess) || ownedDeviceIdentifiers.contains(identifier) else { throw CancellationError() }
@@ -581,7 +796,10 @@ package final class SimulatorScreenHost {
                     throw SimulatorError.operation("The simulator is no longer running, so its display was not attached.")
                 }
             }
-            try await scanDevices()
+            guard let set = knownSet(for: identifier) else {
+                throw SimulatorError.operation("The selected simulator is no longer available")
+            }
+            try await scanDevices(in: set)
             if let pending = connections[identifier] {
                 if preservesConnection { await pending.value }
                 else {
@@ -589,98 +807,107 @@ package final class SimulatorScreenHost {
                 }
             }
             if let failure = connectionFailures[identifier] { throw failure }
-            if sessions[identifier] != nil && awaitingReconnect[identifier] == nil { break }
+            if sessions[identifier]?.connectedController != nil { break }
             guard ContinuousClock.now < deadline else { throw SimulatorError.unavailable("The simulator did not finish opening.") }
             try await Task.sleep(for: .milliseconds(100))
         }
-        guard let controller = sessions[identifier] else { throw CancellationError() }
+        guard let controller = sessions[identifier]?.connectedController else { throw CancellationError() }
         // Refresh synchronization when a connected device is selected again.
         controller.session.updatePasteboardSync()
         if presents, !isInProcess { controller.showAndActivate() }
     }
 
-    /// Reads the sets again and applies what they report. However many ask, one rescan runs and one more waits.
-    private func rescan(testingVisibilityChanged: Bool = false) {
+    private func rescan(_ set: SimulatorDeviceSet) {
         guard isStarted, !stopped, !isTerminating else { return }
-        rescanRequest = rescanRequest == true || testingVisibilityChanged
-        guard rescanning == nil else { return }
-        rescanning = Task { [weak self] in
-            while let self, let testingVisibilityChanged = self.rescanRequest {
-                self.rescanRequest = nil
-                await self.performRescan(testingVisibilityChanged: testingVisibilityChanged)
-            }
-            self?.rescanning = nil
-        }
+        hostedSets[set.address.location]?.observation?.changes.yield()
     }
 
-    /// Rescans before what follows looks at the windows that the rescan may close.
-    private func rescanAndWait() async {
-        rescan()
-        await rescanning?.value
+    func rescan(for id: SimulatorDeviceIdentifier) {
+        if let set = knownSet(for: id) { rescan(set) }
     }
 
-    private func performRescan(testingVisibilityChanged: Bool) async {
-        if testingSetNeedsOpening { await openTestingSet() }
-        do { try await scanDevices(testingVisibilityChanged: testingVisibilityChanged) }
+    func rescanAfterOperation(on id: SimulatorDeviceIdentifier) async {
+        guard let set = knownSet(for: id) else { return }
+        // Cancelling a restart may have left the guest shut down. Finish reading that state even then.
+        await Task { await performRescan(in: set) }.value
+    }
+
+    private func performRescan(in set: SimulatorDeviceSet) async {
+        do { try await scanDevices(in: set) }
         catch is CancellationError {}
-        catch let failure as DeviceOperationFailure {
+        catch SimulatorError.conflict { handleHostConflict() }
+        catch where set !== deviceSet {
+            // A background read of a testing set must not interrupt work on another device.
+            hostLog("Could not read the parallel testing device set: \(error.localizedDescription)")
+        } catch let failure as DeviceOperationFailure {
             // The call that holds the set was already reported when it outlived its limit.
             if case .notSent = failure { hostLog(failure.localizedDescription) } else { report(failure) }
-        } catch let error as SimulatorError {
-            if case .conflict = error { handleHostConflict() }
-            else { report(error) }
         } catch { report(error) }
     }
 
-    private func scanDevices(testingVisibilityChanged: Bool = false) async throws {
+    private func scanDevices(in set: SimulatorDeviceSet) async throws {
         guard !stopped, !isTerminating else { return }
-        defer { updateOwnership(testingVisibilityChanged: testingVisibilityChanged) }
         try conflicts.check()
-        // A restart that ends during this read may not be in it, and asks for another rescan. Until then, what this read
-        // reports about its device says nothing about the device now.
-        let restartsBeforeReading = Set(restarting.keys).union(presentationRestarts)
+        // A restart can finish while a read is pending. Its own scan decides whether to reconnect.
+        let restartsBeforeReading = Set(restarting.keys).union(sessions.compactMap { $1.isRestarting ? $0 : nil })
         let pendingBeforeReading = pendingDeviceIdentifiers
-        let devices = try await readDevices()
+        if set === deviceSet || showsTestingDevices { try await set.refresh() }
+        try Task.checkCancellation()
         guard !stopped, !isTerminating else { return }
+        defer { updateOwnership() }
         try conflicts.check()
+        let location = set.address.location
+        let devices: [SimulatorDeviceRecord]
+        if set === deviceSet || (set === testingSet && showsTestingDevices) {
+            devices = set.devices.filter(Self.isSupported)
+        } else if showsTestingDevices {
+            let tracked = trackedDevices
+            devices = set.devices.filter { tracked.contains($0.identity) }
+        } else {
+            devices = []
+        }
         let booted = devices.filter { $0.simulatorState == .booted && (!(isManaged || isInProcess) || ownedDeviceIdentifiers.contains($0.identity)) }
         let identifiers = Set(booted.map(\.identity))
         let hadDeviceWindows = !sessions.isEmpty
-        for identifier in sessions.keys where !identifiers.contains(identifier) && restarting[identifier] == nil
-            && !presentationRestarts.contains(identifier) && !restartsBeforeReading.contains(identifier) {
-            sessions.removeValue(forKey: identifier)?.invalidate()
-            awaitingReconnect.removeValue(forKey: identifier)
+        for identifier in sessions.keys where identifier.deviceSet == location
+            && !identifiers.contains(identifier) && restarting[identifier] == nil
+            && sessions[identifier]?.isRestarting != true && !restartsBeforeReading.contains(identifier) {
+            sessions.removeValue(forKey: identifier)?.controller.invalidate()
         }
-        for identifier in connections.keys where !identifiers.contains(identifier) {
+        for identifier in connections.keys where identifier.deviceSet == location && !identifiers.contains(identifier) {
             connections[identifier]?.cancel()
         }
         // An accepted open still owns a booting guest even if display connection fails.
         // Only the catalog's stopped/missing devices without an in-flight operation release ownership.
         let running = Set(devices.filter { $0.simulatorState != .shutDown }.map(\.identity))
-        ownedDeviceIdentifiers.formIntersection(running.union(pendingDeviceIdentifiers).union(pendingBeforeReading))
+        let pending = pendingDeviceIdentifiers.union(pendingBeforeReading)
+        ownedDeviceIdentifiers = ownedDeviceIdentifiers.filter {
+            $0.deviceSet != location || running.contains($0) || pending.contains($0)
+                || restartsBeforeReading.contains($0) || sessions[$0]?.isRestarting == true
+        }
         // A restart's boot is not a new boot, so a window closed during the
         // restart stays closed.
-        suppressed.formIntersection(identifiers.union(restarting.keys).union(restartsBeforeReading))
-        connectionFailures = connectionFailures.filter { identifiers.contains($0.key) }
-        if isHeadless { return }
-        // A restarting device connects only after its restart ends, also when
-        // its window was hidden meanwhile.
-        for device in booted where restarting[device.identity] == nil
-            && !presentationRestarts.contains(device.identity)
-            && (sessions[device.identity] == nil || awaitingReconnect[device.identity] != nil)
-            && connections[device.identity] == nil
-            && !releasingDevices.contains(device.identity)
-            && !suppressed.contains(device.identity)
-            && connectionFailures[device.identity] == nil {
-            connect(device)
+        suppressed = suppressed.filter {
+            $0.deviceSet != location || identifiers.contains($0) || restarting[$0] != nil || restartsBeforeReading.contains($0)
         }
+        connectionFailures = connectionFailures.filter { $0.key.deviceSet != location || identifiers.contains($0.key) }
+        if isHeadless { return }
+        for device in booted where shouldConnect(device.identity) { connect(device) }
         if hadDeviceWindows && sessions.isEmpty && !isInProcess { onNoScreens?() }
         onChange?()
     }
 
+    /// A local restart can outlive its window. A managed restart holds only the presentation it prepared.
+    func shouldConnect(_ id: SimulatorDeviceIdentifier) -> Bool {
+        shownDevice(id) != nil && restarting[id] == nil && sessions[id]?.isRestarting != true
+            && sessions[id]?.connectedController == nil
+            && connections[id] == nil && !releasingDevices.contains(id)
+            && !suppressed.contains(id) && connectionFailures[id] == nil
+    }
+
     private var pendingDeviceIdentifiers: Set<SimulatorDeviceIdentifier> {
         openingDevices.union(bootOperations.keys).union(restarting.keys)
-            .union(connections.keys).union(releasingDevices).union(presentationRestarts)
+            .union(connections.keys).union(releasingDevices)
     }
 
     private func connect(_ record: SimulatorDeviceRecord) {
@@ -691,12 +918,12 @@ package final class SimulatorScreenHost {
                 // Keep cancellation tracked until this task unwinds, so a new
                 // boot cannot replace its entry before cleanup.
                 connections.removeValue(forKey: identifier)
-                rescan()
+                rescan(for: identifier)
             }
             do {
                 // Everything below reaches the guest through the device's own connection, which also serves later connections.
-                let set = identifier.deviceSetPath == nil ? deviceSet : testingSet
-                guard let device = try await set?.client(withIdentifier: identifier.identifier) else {
+                guard let set = knownSet(for: identifier),
+                      let device = try await set.client(withIdentifier: identifier.identifier) else {
                     throw SimulatorError.operation("The selected simulator is no longer available")
                 }
                 try await attach(device, as: identifier)
@@ -704,21 +931,27 @@ package final class SimulatorScreenHost {
             } catch SimulatorError.conflict(_) {
                 handleHostConflict()
             } catch {
+                guard !Task.isCancelled, shownDevice(identifier) != nil else { return }
                 connectionFailures[identifier] = error
                 if !openingDevices.contains(identifier) { report(error) }
             }
         }
     }
 
+    private func checkConnection(to id: SimulatorDeviceIdentifier) throws {
+        try Task.checkCancellation()
+        guard !stopped, !isTerminating, !suppressed.contains(id), shownDevice(id) != nil else { throw CancellationError() }
+        try conflicts.check()
+    }
+
     /// Connects `device`'s display, makes its session and presents it, opening before its optional services are ready.
     private func attach(_ device: SimulatorDevice, as identifier: SimulatorDeviceIdentifier) async throws {
         guard let presenter else { return }
         let connected = try await presenter.connectDisplay(DeviceConnectionRequest(device: device, runtime: runtime) { [weak self] in
-            try Task.checkCancellation()
-            guard let self, !stopped, !isTerminating, !suppressed.contains(identifier) else { throw CancellationError() }
-            try conflicts.check()
+            guard let self else { throw CancellationError() }
+            try checkConnection(to: identifier)
         })
-        try Task.checkCancellation()
+        try checkConnection(to: identifier)
         let snapshot = SimulatorDeviceSnapshot(device.record)
         let session = DeviceSession(
             device: snapshot, capabilities: connected.capabilities,
@@ -729,29 +962,34 @@ package final class SimulatorScreenHost {
             recordings: recordings, openLog: { [presenter] in try await presenter.openLog($0) },
             hostKeyboardLanguage: { [presenter] in presenter.hostKeyboardLanguage() },
             pasteboardSync: pasteboardSync, optionalServices: connected.optionalServices,
-            externalDisplayChanges: externalDisplayChanges(of: device),
+            externalDisplayChanges: externalDisplayChanges(of: snapshot),
             appResizeTransport: { try await CoreDeviceAppResizeTransport.make(simulatorUDID: identifier.identifier) })
         try Task.checkCancellation()
-        if let presentation = awaitingReconnect.removeValue(forKey: identifier) {
+        if let screen = sessions[identifier], screen.needsReconnect {
             try conflicts.check()
-            presentation.reconnect(session, present: !isInProcess)
+            screen.needsReconnect = false
+            screen.controller.reconnect(session, present: !isInProcess)
             finishConnecting(session)
             connected.startOptionalServices()
             return
         }
         let presentation = try presenter.makePresentation(of: session, offersLifetimeChoice: offersLifetimeChoice,
                                                           events: presentationEvents())
-        try conflicts.check()
-        sessions[identifier] = presentation
-        if !isInProcess { presentation.showNew() }
+        try present(presentation, for: identifier)
         finishConnecting(session)
         connected.startOptionalServices()
     }
 
-    private func presentationEvents() -> DevicePresentationEvents {
+    func present(_ presentation: any DevicePresentation, for identifier: SimulatorDeviceIdentifier) throws {
+        try conflicts.check()
+        sessions[identifier] = HostedPresentation(presentation)
+        if !isInProcess { presentation.showNew() }
+    }
+
+    func presentationEvents() -> DevicePresentationEvents {
         var onShutDown: (@MainActor (any DevicePresentation) -> Void)?
         if isInProcess {
-            onShutDown = { [weak self] presentation in self?.onShutDown?(presentation.session.device.id) }
+            onShutDown = { [weak self] presentation in self?.onShutDown?(presentation) }
         }
         return DevicePresentationEvents(
             reportDetachedCapture: { [weak self] error in
@@ -761,7 +999,7 @@ package final class SimulatorScreenHost {
                 self?.presentationClosed(presentation, choice: choice)
             }, onRestart: { [weak self] presentation, erasing in
                 guard let self else { return }
-                if self.isInProcess { self.onRestart?(presentation.session.device.id, erasing) }
+                if self.isInProcess { self.onRestart?(presentation, erasing) }
                 else { self.restartDevice(presentation, erasing: erasing) }
             }, onShutDown: onShutDown)
     }
@@ -814,9 +1052,13 @@ package final class SimulatorScreenHost {
 
     /// The changes sent to `device`'s external display, which every session of
     /// the device shares.
-    private func externalDisplayChanges(of device: SimulatorDevice) -> ExternalDisplayChanges {
-        let changes = externalDisplayQueues[device.identity]?.changes ?? ExternalDisplayChanges()
-        externalDisplayQueues[device.identity] = (device.name, changes)
+    func externalDisplayChanges(of device: SimulatorDeviceSnapshot) -> ExternalDisplayChanges {
+        let changes = externalDisplayQueues[device.id]?.changes ?? ExternalDisplayChanges()
+        if device.id.deviceSetPath != nil {
+            // Powering off a closed window's display may be the last reason to observe its set.
+            changes.onIdle = { [weak self] in self?.retireUnusedTestingSets() }
+        }
+        externalDisplayQueues[device.id] = (device.name, changes)
         return changes
     }
 
@@ -832,8 +1074,6 @@ package final class SimulatorScreenHost {
         let session = presentation.session
         let identifier = session.device.id
         sessions.removeValue(forKey: identifier)
-        awaitingReconnect.removeValue(forKey: identifier)
-        presentationRestarts.remove(identifier)
         ownedDeviceIdentifiers.remove(identifier)
         // A device left running keeps its window closed until it shuts down.
         suppressed.insert(identifier)
@@ -878,7 +1118,7 @@ package final class SimulatorScreenHost {
             do { try await session.finishRecording() } catch { hostLog(error.localizedDescription) }
             guard let self, !self.yieldedToAnotherHost,
                   !Task.isCancelled,
-                  await self.isRunning(identifier.identifier, deviceSetPath: tools.deviceSetPath) else {
+                  await self.isRunning(identifier) else {
                 self?.closingShutdowns.removeValue(forKey: identifier)
                 self?.updateOwnership()
                 return
@@ -907,17 +1147,36 @@ package final class SimulatorScreenHost {
     }
 
     /// Whether shutdown is needed, now or, from a set that cannot answer, as the set last reported.
-    private func isRunning(_ identifier: String, deviceSetPath: String?) async -> Bool {
-        do { try await (deviceSetPath == nil ? deviceSet : testingSet)?.refresh() }
+    private func isRunning(_ id: SimulatorDeviceIdentifier) async -> Bool {
+        do { try await knownSet(for: id)?.refresh() }
         catch { hostLog("Could not read the device set: \(error.localizedDescription)") }
-        return wasLastRunning(identifier, deviceSetPath: deviceSetPath)
+        return wasLastRunning(id)
+    }
+
+    private func lastReportedState(of id: SimulatorDeviceIdentifier) -> SimulatorDeviceState? {
+        knownSet(for: id)?.devices.first { $0.identifier == id.identifier }?.simulatorState
+    }
+
+    func screenEnd(for id: SimulatorDeviceIdentifier) -> SimulatorScreenEnd {
+        switch lastReportedState(of: id) {
+        case .shutDown: .deviceStopped
+        case .shuttingDown: .deviceStopping
+        default: .closed
+        }
     }
 
     /// Stopped and already stopping devices need no action.
-    private func wasLastRunning(_ identifier: String, deviceSetPath: String?) -> Bool {
-        let set = deviceSetPath == nil ? deviceSet : testingSet
-        guard let device = set?.devices.first(where: { $0.identifier == identifier }) else { return false }
-        return device.simulatorState != .shutDown && device.simulatorState != .shuttingDown
+    private func wasLastRunning(_ id: SimulatorDeviceIdentifier) -> Bool {
+        guard let state = lastReportedState(of: id) else { return false }
+        return state != .shutDown && state != .shuttingDown
+    }
+
+    private func finishExternalDisplayChanges(for identifier: SimulatorDeviceIdentifier) async throws {
+        guard let changes = externalDisplayQueues[identifier]?.changes else { return }
+        guard await changes.idle(before: .now + HostPreferences.terminationLimit) else {
+            throw SimulatorError.operation("The simulator's external displays did not finish disconnecting.")
+        }
+        externalDisplayQueues.removeValue(forKey: identifier)
     }
 
     /// Waits up to TerminationTimeout for every external-display queue, including closed windows.
@@ -959,7 +1218,7 @@ package final class SimulatorScreenHost {
     }
 
     /// Shuts down windowed devices and waits for closed-window shutdowns within TerminationTimeout.
-    private func shutDownForTermination(_ devices: [(identifier: String, deviceSetPath: String?)]) async -> [String] {
+    private func shutDownForTermination(_ devices: [SimulatorDeviceIdentifier]) async -> [String] {
         // Ownership is checked when the shutdowns start, after any wait.
         guard !yieldedToAnotherHost else { return [] }
         var failures: [String] = []
@@ -967,12 +1226,17 @@ package final class SimulatorScreenHost {
             Task { () -> String? in await shutdown.value; return nil }
         }
         // A quit waits only briefly for a set that stopped answering: what it last reported decides then.
-        for set in [deviceSet, testingSet].compactMap(\.self) {
-            do { try await set.refresh(waitingAtMost: DeviceOperationLimit.terminationStopGrace) }
-            catch { hostLog("Could not read the device set: \(error.localizedDescription)") }
+        let readDeadline = ContinuousClock.now + DeviceOperationLimit.terminationStopGrace
+        let sets = Set(devices.map(\.deviceSet)).compactMap { hostedSets[$0]?.set }
+        let reads = sets.map { set in
+            Task {
+                do { try await set.refresh(waitingAtMost: ContinuousClock.now.duration(to: readDeadline)) }
+                catch { hostLog("Could not read the device set: \(error.localizedDescription)") }
+            }
         }
+        for read in reads { await read.value }
         guard !yieldedToAnotherHost else { return failures }
-        for device in devices where wasLastRunning(device.identifier, deviceSetPath: device.deviceSetPath) {
+        for device in devices where wasLastRunning(device) {
             do {
                 let tools = try DeviceTools(identifier: device.identifier, xcodeURL: runtime.xcodeURL,
                                             deviceSetPath: device.deviceSetPath)
@@ -1010,7 +1274,7 @@ package final class SimulatorScreenHost {
         }
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             restarting[identifier] = Task {
-                defer { restarting.removeValue(forKey: identifier); rescan() }
+                defer { restarting.removeValue(forKey: identifier); rescan(for: identifier) }
                 do {
                     let tools = try DeviceTools(identifier: identifier.identifier, xcodeURL: runtime.xcodeURL,
                                                 deviceSetPath: identifier.deviceSetPath)
@@ -1027,7 +1291,7 @@ package final class SimulatorScreenHost {
     package func restartDevice(_ controller: any DevicePresentation, erasing: Bool,
                                completion: ((Error?) -> Void)? = nil) {
         let identifier = controller.session.device.id
-        guard !stopped, sessions[identifier] === controller, restarting[identifier] == nil,
+        guard !stopped, let screen = sessions[identifier], screen.controller === controller, restarting[identifier] == nil,
               bootOperations[identifier] == nil else {
             completion?(SimulatorError.operation("This simulator already has a device operation in progress."))
             return
@@ -1046,7 +1310,7 @@ package final class SimulatorScreenHost {
             completion?(SimulatorError.operation("This simulator already has a device operation in progress."))
             return
         }
-        awaitingReconnect[identifier] = controller
+        screen.needsReconnect = true
         bootOperations[identifier] = tools
         restarting[identifier] = Task { [weak self] in
             await controller.prepareForRestart()
@@ -1059,12 +1323,12 @@ package final class SimulatorScreenHost {
             self.bootOperations.removeValue(forKey: identifier)
             self.restarting.removeValue(forKey: identifier)
             // A window whose device is still down closes; a booted device reconnects.
-            await self.rescanAndWait()
+            await self.rescanAfterOperation(on: identifier)
             if let completion { completion(failure); return }
             guard let failure, !(failure is CancellationError), !self.stopped else { return }
             // Cancelling a restart is part of closing its device, which reads the state next.
             if failure is DeviceRestartInterruption { hostLog(failure.localizedDescription); return }
-            if self.sessions[identifier] === controller { controller.present(failure) } else { self.report(failure) }
+            if self.sessions[identifier] === screen { controller.present(failure) } else { self.report(failure) }
         }
     }
 
@@ -1131,9 +1395,7 @@ package final class SimulatorScreenHost {
         let retryingCleanup = stopped
         let keepsRunning = isInProcess || (keepingDevicesRunning
             ?? HostPreferences.defaults.bool(forKey: HostPreferences.detachOnAppQuit))
-        let devices = keepsRunning ? [] : ownedDeviceIdentifiers.union(sessions.keys).sorted().map {
-            (identifier: $0.identifier, deviceSetPath: $0.deviceSetPath)
-        }
+        let devices = keepsRunning ? [] : ownedDeviceIdentifiers.union(sessions.keys).sorted()
         let task = Task {
             defer { stoppingTask = nil }
             if retryingCleanup {
@@ -1156,7 +1418,7 @@ package final class SimulatorScreenHost {
         await presenter?.finishCaptures(before: .now + (captureFinishLimit ?? HostPreferences.terminationLimit)) ?? []
     }
 
-    private func finishStopping(devices: [(identifier: String, deviceSetPath: String?)]) async throws {
+    private func finishStopping(devices: [SimulatorDeviceIdentifier]) async throws {
         var failures: [String] = []
         let pending = Array(connections.values) + Array(restarting.values)
         pending.forEach { $0.cancel() }
@@ -1165,12 +1427,10 @@ package final class SimulatorScreenHost {
         for task in pending where await !task.ends(before: deadline) {
             failures.append("A device's connection or restart had not finished before the context stopped.")
         }
-        for controller in sessions.values { controller.invalidate() }
-        disconnectedSessions += sessions.values.map(\.session)
+        for screen in sessions.values { screen.controller.invalidate() }
+        disconnectedSessions += sessions.values.map(\.controller.session)
         let recordingFailures = await recordings.finishAll()
         sessions.removeAll()
-        awaitingReconnect.removeAll()
-        presentationRestarts.removeAll()
         let inputFailures = await finishDisconnectedInput()
         let displayFailures = await finishExternalDisplayChanges()
         failures += inputFailures + displayFailures + (await shutDownForTermination(devices))
@@ -1187,12 +1447,12 @@ package final class SimulatorScreenHost {
 
     private func finishObservationRemovals() async -> [String] {
         let deadline = ContinuousClock.now + DeviceOperationLimit.terminationStopGrace
-        var unfinished: [Task<Void, Never>] = []
-        for removal in observationRemovals where await !removal.ends(before: deadline) {
-            unfinished.append(removal)
+        while let removal = observationRemovals.values.first {
+            guard await removal.ends(before: deadline) else {
+                return ["A device-set observation had not been removed before the context stopped."]
+            }
         }
-        observationRemovals = unfinished
-        return unfinished.isEmpty ? [] : ["A device-set observation had not been removed before the context stopped."]
+        return []
     }
 
     package func shutdown() {
@@ -1202,17 +1462,15 @@ package final class SimulatorScreenHost {
         conflicts.onConflict = nil
         touchIndicatorObservation = nil
         testingDevicesObservation = nil
-        if let notificationToken { observationRemovals.append(deviceSet.stopObserving(notificationToken)) }
-        notificationToken = nil
-        if let testingSet, let testingNotificationToken {
-            observationRemovals.append(testingSet.stopObserving(testingNotificationToken))
-        }
-        testingNotificationToken = nil
+        testingSelection.cancel()
+        cancelRegistration()
+        for location in hostedSets.keys { stopObservingSet(at: location) }
+        hostedSets.removeAll()
+        testingSet = nil
+        unresponsiveSet = nil
         for follower in healthFollowers.values { follower.cancel() }
         healthFollowers.removeAll()
-        rescanRequest = nil
-        rescanning?.cancel()
-        testingSetWatcher?.cancel()
+        testingSetWatcher?.source.cancel()
         testingSetWatcher = nil
         for task in connections.values { task.cancel() }
         connections.removeAll()
@@ -1220,10 +1478,8 @@ package final class SimulatorScreenHost {
         bootOperations.removeAll()
         for task in restarting.values { task.cancel() }
         restarting.removeAll()
-        awaitingReconnect.removeAll()
-        presentationRestarts.removeAll()
-        for session in sessions.values { session.invalidate() }
-        disconnectedSessions += sessions.values.map(\.session)
+        for screen in sessions.values { screen.controller.invalidate() }
+        disconnectedSessions += sessions.values.map(\.controller.session)
         sessions.removeAll()
     }
 }

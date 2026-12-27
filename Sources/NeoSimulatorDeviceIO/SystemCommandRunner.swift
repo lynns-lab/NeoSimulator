@@ -36,24 +36,28 @@ package enum DeviceToolPaths {
 
 package struct SystemCommand: Sendable {
     package let executable: URL
-    package let arguments: [String]
+    private let toolArguments: [String]
+    fileprivate let deviceSet: DeviceSetLocation
+    package var arguments: [String] { deviceSet.simctlArguments(toolArguments) }
     /// Nil inherits this process's environment.
     package let environment: [String: String]?
     package let policy: CommandPolicy
 
-    package init(executable: URL, arguments: [String], environment: [String: String]? = nil, policy: CommandPolicy) {
+    package init(executable: URL, arguments: [String], environment: [String: String]? = nil,
+                 deviceSet: DeviceSetLocation = .init(), policy: CommandPolicy) {
         self.executable = executable
-        self.arguments = arguments
+        self.toolArguments = arguments
+        self.deviceSet = deviceSet
         self.environment = environment
         self.policy = policy
     }
 
-    package static func simctl(xcodeURL: URL, arguments: [String], deviceSetPath: String? = nil, policy: CommandPolicy,
+    package static func simctl(xcodeURL: URL, arguments: [String], deviceSet: DeviceSetLocation = .init(), policy: CommandPolicy,
                                coreSimulatorFrameworkURL: URL = URL(fileURLWithPath: DeviceToolPaths.coreSimulatorFramework, isDirectory: true)) -> Self {
         // Xcode's shell wrapper can install global developer components before any command, including list.
         Self(executable: coreSimulatorFrameworkURL.appendingPathComponent(DeviceToolPaths.simctlBinary),
-             arguments: deviceSetPath.map { ["--set", $0] + arguments } ?? arguments,
-             environment: developerEnvironment(xcodeURL), policy: policy)
+             arguments: arguments, environment: developerEnvironment(xcodeURL),
+             deviceSet: deviceSet, policy: policy)
     }
 
     /// A nil Xcode leaves the developer directory to this process's environment.
@@ -393,11 +397,15 @@ private actor CommandExecution {
             (continuation: CheckedContinuation<(Int32, Process.TerminationReason), any Error>) in
             process.terminationHandler = { continuation.resume(returning: ($0.terminationStatus, $0.terminationReason)) }
             do {
+                try command.deviceSet.checkCurrent()
+                // Cancellation can arrive while the command's serial executor is checking the directory.
+                if command.policy.cancellation == .stopsChild { try Task.checkCancellation() }
                 try process.run()
             } catch {
                 process.terminationHandler = nil
                 close(stdoutHandle, stderrHandle)
-                continuation.resume(throwing: CommandFailure.notStarted(executable: command.executable, underlying: error))
+                if error is CancellationError { continuation.resume(throwing: error) }
+                else { continuation.resume(throwing: CommandFailure.notStarted(executable: command.executable, underlying: error)) }
                 return
             }
             self.process = process

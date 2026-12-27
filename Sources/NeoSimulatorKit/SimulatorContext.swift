@@ -143,12 +143,12 @@ package struct SimulatorContextConfiguration {
 @MainActor
 package struct ManagedGuestLifetime {
     package let windowClosed: (SimulatorDeviceIdentifier, DeviceLifetimeChoice?, Task<Void, any Error>) -> Void
-    package let restart: (SimulatorDeviceIdentifier, Bool) -> Void
-    package let shutDown: (SimulatorDeviceIdentifier) -> Void
+    package let restart: (InventoryDevice, Bool) -> Void
+    package let shutDown: (InventoryDevice) -> Void
 
     package init(windowClosed: @escaping (SimulatorDeviceIdentifier, DeviceLifetimeChoice?, Task<Void, any Error>) -> Void,
-                 restart: @escaping (SimulatorDeviceIdentifier, Bool) -> Void,
-                 shutDown: @escaping (SimulatorDeviceIdentifier) -> Void) {
+                 restart: @escaping (InventoryDevice, Bool) -> Void,
+                 shutDown: @escaping (InventoryDevice) -> Void) {
         self.windowClosed = windowClosed
         self.restart = restart
         self.shutDown = shutDown
@@ -372,7 +372,7 @@ public final class SimulatorContext {
         return context
     }
 
-    private init(engine: SimulatorScreenHost, configuration: SimulatorContextConfiguration) {
+    init(engine: SimulatorScreenHost, configuration: SimulatorContextConfiguration) {
         self.engine = engine
         guestLifetime = configuration.guestLifetime
         onError = configuration.onError
@@ -410,21 +410,23 @@ public final class SimulatorContext {
             let detail = failure.map { "\n\($0.localizedDescription)" } ?? ""
             self.report(SimulatorError.conflict("\(name) is now displaying the simulators.\(detail)"))
         }
-        engine.onRestart = { [weak self] id, erasing in
+        // A screen can outlive the catalog that listed its device. Management revalidates the
+        // session's record against its own set, even when the manager now lists another set.
+        engine.onRestart = { [weak self] presentation, erasing in
             guard let self else { return }
-            if let guestLifetime = self.guestLifetime {
-                guestLifetime.restart(id, erasing)
-                return
+            if let guestLifetime {
+                guestLifetime.restart(presentation.session.model.inventory, erasing)
+            } else {
+                self.engine.restartDevice(presentation, erasing: erasing)
             }
-            guard let controller = self.engine.presentation(for: id) else { return }
-            self.engine.restartDevice(controller, erasing: erasing)
         }
-        engine.onShutDown = { [weak self] id in
+        engine.onShutDown = { [weak self] presentation in
             guard let self else { return }
-            if let guestLifetime = self.guestLifetime {
-                guestLifetime.shutDown(id)
+            if let guestLifetime {
+                guestLifetime.shutDown(presentation.session.model.inventory)
                 return
             }
+            let id = presentation.session.device.id
             Task {
                 do { try await self.shutDown(id) }
                 catch { self.report(error) }
@@ -518,14 +520,14 @@ public final class SimulatorContext {
         if let task = boots[id] { return try await CoreDeviceRuntime.preparedValue(of: task) }
         let task = Task {
             defer { self.boots[id] = nil }
-            let state = try await self.state(of: id)
+            let (selected, state) = try await self.engine.guestState(for: id)
             if state == .booted { return SimulatorBootOutcome.alreadyRunning }
             if state != .booting {
                 let tools = try DeviceTools(identifier: id.identifier, xcodeURL: self.xcodeURL, deviceSetPath: id.deviceSetPath)
                 try await tools.boot()
             }
             let deadline = ContinuousClock.now + .seconds(120)
-            let running = try await self.engine.waitForDevice(id, until: { $0.simulatorState != .booting }, deadline: deadline)
+            let running = try await self.engine.waitForDevice(selected, until: { $0.simulatorState != .booting }, deadline: deadline)
             guard running?.simulatorState == .booted else {
                 throw SimulatorError.operation("The simulator did not finish starting.")
             }
@@ -607,14 +609,14 @@ public final class SimulatorContext {
                 let reason: SimulatorScreenEnd
                 if intent.shutsDownGuest {
                     await self.engine.cancelRestart(for: id)
-                    let state = try await self.state(of: id)
+                    let (selected, state) = try await self.engine.guestState(for: id, shuttingDown: true)
                     if state != .shutDown && state != .shuttingDown {
                         let tools = try DeviceTools(identifier: id.identifier, xcodeURL: self.xcodeURL,
                                                     deviceSetPath: id.deviceSetPath)
                         try await tools.shutdown()
                     }
                     let deadline = ContinuousClock.now + .seconds(120)
-                    guard try await self.engine.waitForDevice(id, until: { $0.simulatorState == .shutDown }, deadline: deadline) != nil else {
+                    guard try await self.engine.waitForDevice(selected, until: { $0.simulatorState == .shutDown }, deadline: deadline) != nil else {
                         throw SimulatorError.operation("The selected simulator is no longer available.")
                     }
                     reason = .deviceStopped
@@ -693,13 +695,6 @@ public final class SimulatorContext {
         try await beginRelease(id, shutsDownGuest: false).value
     }
 
-    private func state(of id: SimulatorDeviceIdentifier) async throws -> SimulatorDeviceState {
-        guard let device = try await engine.readDevice(id) else {
-            throw SimulatorError.operation("The selected simulator is no longer available.")
-        }
-        return device.simulatorState
-    }
-
     private func checkActive() throws {
         guard !isStopped else {
             throw SimulatorError.operation("The simulator context has been invalidated.")
@@ -711,16 +706,7 @@ public final class SimulatorContext {
         let opened = engine.openedDeviceIdentifiers
         let ended = screens.keys.filter { releases[$0] == nil && !opened.contains($0) }
         guard !ended.isEmpty else { return }
-        let devices = engine.availableSimulatorDevices()
-        for id in ended {
-            let state = devices.first { $0.id == id }?.state
-            let reason: SimulatorScreenEnd = switch state {
-            case .shutDown: .deviceStopped
-            case .shuttingDown: .deviceStopping
-            default: .closed
-            }
-            finishScreen(id, reason: reason)
-        }
+        for id in ended { finishScreen(id, reason: engine.screenEnd(for: id)) }
     }
 
     private func finishScreen(_ id: SimulatorDeviceIdentifier, reason: SimulatorScreenEnd) {

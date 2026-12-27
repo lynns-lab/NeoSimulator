@@ -78,11 +78,55 @@ struct InstallationInspectorTests {
         printf '%s\n' "$@"
         """#, to: fixture.simctlBinaryURL)
         let output = try await SystemCommandRunner().run(.simctl(
-            xcodeURL: fixture.targetXcodeURL, arguments: arguments, deviceSetPath: "/custom/XCTestDevices", policy: .uninterrupted,
+            xcodeURL: fixture.targetXcodeURL, arguments: arguments, deviceSet: .init("/custom/XCTestDevices"), policy: .uninterrupted,
             coreSimulatorFrameworkURL: fixture.coreSimulatorFrameworkURL
         ))
         #expect(output.terminationStatus == 0)
         #expect(output.stdoutText == (["--set", "/custom/XCTestDevices"] + arguments).joined(separator: "\n"))
+    }
+
+    @Test(arguments: [false, true])
+    func aPreparedCommandDoesNotFollowARedirectedDeviceSet(destinationExists: Bool) async throws {
+        let fixture = try InstallationFixture()
+        let first = fixture.directory.url.appendingPathComponent("First")
+        let second = fixture.directory.url.appendingPathComponent("Second")
+        let link = fixture.directory.url.appendingPathComponent("Current")
+        let destination = second.appendingPathComponent("Devices")
+        try FileManager.default.createDirectory(at: first.appendingPathComponent("Devices"), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: destinationExists ? destination : second, withIntermediateDirectories: true)
+        for directory in [first, second] {
+            try FileManager.default.createDirectory(at: directory.appendingPathComponent("Nested"), withIntermediateDirectories: false)
+        }
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: first.appendingPathComponent("Nested"))
+        try InstallationFixture.writeExecutable(content: #"""
+        #!/bin/sh
+        printf '%s' "$2" > "$0.started"
+        """#, to: fixture.simctlBinaryURL)
+        let requested = fixture.directory.url.path + "//Missing/../Current/../Devices"
+        func command() throws -> SystemCommand {
+            let path = try #require(SimulatorDeviceSets.testingPath(showTesting: true, customPath: requested))
+            return .simctl(xcodeURL: fixture.targetXcodeURL, arguments: ["boot", "phone"],
+                deviceSet: .init(resolvedPath: path), policy: .uninterrupted,
+                coreSimulatorFrameworkURL: fixture.coreSimulatorFrameworkURL)
+        }
+        let pending = try command()
+        let selected = first.resolvingSymlinksInPath().appendingPathComponent("Devices").path
+        #expect(pending.arguments == ["--set", selected, "boot", "phone"])
+        let id = DeviceInventoryID.simulator(udid: "phone", deviceSetPath: selected)
+        #expect(DeviceInventoryID.simulator(udid: "phone", deviceSetPath: requested) == id)
+        #expect(DeviceInventoryID.simulator(SimulatorDeviceIdentifier("phone", deviceSetPath: requested)) == id)
+        try FileManager.default.removeItem(at: first)
+        try FileManager.default.createSymbolicLink(at: first, withDestinationURL: second)
+
+        let runner = SystemCommandRunner()
+        let marker = fixture.simctlBinaryURL.path + ".started"
+        let failure = try await #require(throws: CommandFailure.self) { _ = try await runner.run(pending) }
+        guard case .notStarted(_, let reason) = failure else { Issue.record("Reported a started command"); return }
+        #expect((reason as? DeviceIOError)?.identifier == "simulator-device-set")
+        #expect(!FileManager.default.fileExists(atPath: marker))
+        _ = try await runner.run(command())
+        let used = try String(contentsOfFile: marker, encoding: .utf8)
+        #expect(used == second.resolvingSymlinksInPath().appendingPathComponent("Devices").path)
     }
 
     @Test func targetXcodeDoesNotRequirePreferenceKeyStrings() async throws {
@@ -410,7 +454,7 @@ struct XcodeConnectionsTests {
         #expect(tracker.xcodeURL(forDevice: normal.deviceID) == normal.xcodeURL)
         #expect(tracker.xcodeURL(forDevice: clone.deviceID) == clone.xcodeURL)
         let normalDevice = SimulatorHostDevice(identifier: "A", name: "Normal", descriptiveName: "Normal", runtimeIdentifier: "runtime", runtimeName: "iOS", productFamily: "iPhone", state: .booted)
-        let cloneDevice = SimulatorHostDevice(identifier: "A", name: "Clone", descriptiveName: "Clone", runtimeIdentifier: "runtime", runtimeName: "iOS", productFamily: "iPhone", state: .booted, deviceSetPath: path)
+        let cloneDevice = SimulatorHostDevice(identifier: "A", name: "Clone", descriptiveName: "Clone", runtimeIdentifier: "runtime", runtimeName: "iOS", productFamily: "iPhone", state: .booted, deviceSet: .init(path))
         let registrations = [normal, clone].enumerated().map { index, connection in
             RendererRegistration(processIdentifier: Int32(index + 1), applicationPath: "/Renderer.app", xcodePath: connection.xcodeURL.path,
                                  sessionIdentifier: "session\(index)", deviceIdentifiers: [connection.deviceID])
@@ -443,7 +487,7 @@ struct XcodeConnectionsTests {
             commands.withLock { $0.append(["guest", "\(change)"]) }
         }, audioDevices: { Issue.record("Unsupported custom-set audio must not be queried"); return ([], []) })
         let device = InventoryDevice.simulator(SimulatorHostDevice(identifier: "same-udid", name: "Clone", descriptiveName: "Clone",
-            runtimeIdentifier: "runtime", runtimeName: "iOS", productFamily: "iPhone", state: .booted, deviceSetPath: "/custom/XCTestDevices"))
+            runtimeIdentifier: "runtime", runtimeName: "iOS", productFamily: "iPhone", state: .booted, deviceSet: .init("/custom/XCTestDevices")))
         let (settings, issues, _) = await backend.merged(of: device)
         #expect(settings.appearance == .light && settings.contentSize == .medium && settings.increaseContrast == false)
         #expect(settings.reduceMotion == true && settings.audioOutputDevice == nil && issues.isEmpty)
@@ -456,7 +500,12 @@ struct XcodeConnectionsTests {
 
     @Test @MainActor func rendererRequestsDoNotAcceptAnAcknowledgementFromTheOtherDeviceSet() async throws {
         let center = NotificationCenter()
-        let path = "/custom/XCTestDevices"
+        let directory = try TemporaryTestDirectory()
+        let current = directory.url.appendingPathComponent("Current")
+        let previous = directory.url.appendingPathComponent("Previous")
+        try FileManager.default.createDirectory(at: current, withIntermediateDirectories: false)
+        try FileManager.default.createSymbolicLink(at: previous, withDestinationURL: current)
+        let path = current.resolvingSymlinksInPath().path
         let target = DeviceInventoryID.simulator(udid: "same-udid", deviceSetPath: path)
         let renderer = RendererRegistration(processIdentifier: 1, applicationPath: "/Renderer.app", xcodePath: "/Xcode.app",
                                             sessionIdentifier: "owner-session", deviceIdentifiers: [target])
@@ -474,6 +523,8 @@ struct XcodeConnectionsTests {
             let name = Notification.Name("dev.lynnswap.NeoSimulator.\(acknowledgement)")
             center.post(name: name, object: info["requestIdentifier"],
                         userInfo: ["udid": "same-udid", "error": "Wrong set acknowledged the request"])
+            center.post(name: name, object: info["requestIdentifier"],
+                        userInfo: ["udid": "same-udid", "deviceSetPath": previous.path, "error": "Previous set replied"])
             center.post(name: name, object: info["requestIdentifier"],
                         userInfo: ["udid": "same-udid", "deviceSetPath": path])
         }
@@ -951,7 +1002,7 @@ struct SimulatorSettingsBackendTests {
     private func envelope(_ value: String) -> Data { Data(("{\"result\":" + value + "}").utf8) }
     private func simulator(_ identifier: String, deviceSetPath: String? = nil) -> InventoryDevice {
         .simulator(SimulatorHostDevice(identifier: identifier, name: "Fixture", descriptiveName: "Fixture",
-            runtimeIdentifier: "runtime", runtimeName: "iOS", productFamily: "iPhone", state: .booted, deviceSetPath: deviceSetPath))
+            runtimeIdentifier: "runtime", runtimeName: "iOS", productFamily: "iPhone", state: .booted, deviceSet: .init(deviceSetPath)))
     }
 
     private func remote(_ reality: String, features: [String], connection: String = "connected") throws -> InventoryDevice {

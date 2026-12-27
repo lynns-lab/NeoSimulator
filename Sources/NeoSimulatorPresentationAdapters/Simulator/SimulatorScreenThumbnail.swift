@@ -156,7 +156,7 @@ package final class SimulatorScreenThumbnail: DeviceThumbnailSource {
         if let owner = device.ownerXcodeURL ?? device.catalogXcodeURL { xcodeURL = owner }
         else { xcodeURL = try await CoreDeviceRuntime.uiXcodeURL() }
         let runtime = try await SimulatorPresentationRuntime.load(xcodeURL: xcodeURL)
-        let set = try await SimulatorDeviceSet.load(xcodeURL: xcodeURL, path: device.deviceSetPath)
+        let set = try await SimulatorDeviceSet.load(xcodeURL: xcodeURL, location: device.address.location)
         guard let lease = try await set.leaseClient(withIdentifier: device.identifier) else {
             throw SimulatorError.unavailable("The simulator is no longer available.")
         }

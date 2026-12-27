@@ -711,7 +711,8 @@ package final class RendererDeviceRequestWaiter {
                     object: requestIdentifier, queue: .main
                 ) { [weak self] notification in
                     let acknowledged = (notification.userInfo?["udid"] as? String).map {
-                        DeviceInventoryID.simulator(udid: $0, deviceSetPath: notification.userInfo?["deviceSetPath"] as? String)
+                        DeviceInventoryID.simulator(SimulatorDeviceIdentifier($0,
+                            resolvedDeviceSetPath: notification.userInfo?["deviceSetPath"] as? String))
                     }
                     let failure = notification.userInfo?["error"] as? String
                     let didStartSimulator = notification.userInfo?["didStartSimulator"] as? Bool ?? false

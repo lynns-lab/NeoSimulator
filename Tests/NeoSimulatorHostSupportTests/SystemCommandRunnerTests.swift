@@ -74,6 +74,21 @@ struct SystemCommandRunnerTests {
         #expect(try scope.leftovers().isEmpty)
     }
 
+    @Test(arguments: [CommandPolicy.deviceLifecycleTool, .uninterrupted])
+    func cancellationDuringSetupIsCheckedBeforeLaunchingTheChild(_ policy: CommandPolicy) async throws {
+        let scope = try CommandScope(cancelDuringSetup: true)
+        let command = SystemCommand(executable: URL(fileURLWithPath: "/bin/echo"), arguments: ["test"],
+                                    deviceSet: .init(scope.directory.path), policy: policy)
+        let attempt = Task { try await scope.runner.run(command) }
+        if policy.cancellation == .stopsChild {
+            await #expect(throws: CancellationError.self) { try await attempt.value }
+        } else {
+            let output = try await attempt.value
+            #expect(output.terminationStatus == 0 && output.stdoutText == command.arguments.joined(separator: " "))
+        }
+        #expect(try scope.leftovers().isEmpty)
+    }
+
     @Test func aChildThatCannotStartIsDistinctFromOneThatWasStopped() async throws {
         let scope = try CommandScope()
         let missing = scope.directory.appendingPathComponent("missing")
@@ -378,14 +393,19 @@ private final class CommandScope: Sendable {
     private final class ScopedFileManager: FileManager, @unchecked Sendable {
         let root: URL
         let failsRemoval: Bool
+        let cancelDuringSetup: Bool
 
-        init(root: URL, failsRemoval: Bool) {
+        init(root: URL, failsRemoval: Bool, cancelDuringSetup: Bool) {
             self.root = root
             self.failsRemoval = failsRemoval
+            self.cancelDuringSetup = cancelDuringSetup
             super.init()
         }
 
-        override var temporaryDirectory: URL { root }
+        override var temporaryDirectory: URL {
+            if cancelDuringSetup { withUnsafeCurrentTask { $0?.cancel() } }
+            return root
+        }
 
         override func removeItem(at url: URL) throws {
             if failsRemoval, url.deletingLastPathComponent().standardizedFileURL == root.standardizedFileURL {
@@ -400,13 +420,14 @@ private final class CommandScope: Sendable {
     private let root: URL
     let runner: SystemCommandRunner
 
-    init(failsRemoval: Bool = false, uninterrupted: UninterruptedCommands = .shared) throws {
+    init(failsRemoval: Bool = false, cancelDuringSetup: Bool = false, uninterrupted: UninterruptedCommands = .shared) throws {
         let base = FileManager.default.temporaryDirectory.appendingPathComponent("SystemCommandRunnerTests-\(UUID().uuidString)", isDirectory: true)
         directory = base.appendingPathComponent("fixture", isDirectory: true)
         root = base.appendingPathComponent("temporary", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        runner = SystemCommandRunner(fileManager: ScopedFileManager(root: root, failsRemoval: failsRemoval), uninterrupted: uninterrupted)
+        let files = ScopedFileManager(root: root, failsRemoval: failsRemoval, cancelDuringSetup: cancelDuringSetup)
+        runner = SystemCommandRunner(fileManager: files, uninterrupted: uninterrupted)
     }
 
     deinit { try? FileManager.default.removeItem(at: root.deletingLastPathComponent()) }

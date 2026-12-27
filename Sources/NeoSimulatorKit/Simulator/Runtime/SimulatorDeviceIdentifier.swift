@@ -13,9 +13,16 @@ public struct SimulatorDeviceIdentifier: Hashable, Codable, Sendable, Comparable
     ///   - identifier: The simulator's UDID.
     ///   - deviceSetPath: The path of the simulator's device set, or `nil` for Xcode's default device set.
     public init(_ identifier: String, deviceSetPath: String? = nil) {
-        self.identifier = identifier
-        self.deviceSetPath = deviceSetPath.map(DeviceAddress.normalized(path:))
+        self.init(identifier, resolvedDeviceSetPath: DeviceSetLocation(deviceSetPath).path)
     }
+
+    package init(_ identifier: String, resolvedDeviceSetPath: String?) {
+        self.identifier = identifier
+        deviceSetPath = resolvedDeviceSetPath
+    }
+
+    var deviceSet: DeviceSetLocation { .init(resolvedPath: deviceSetPath) }
+
     package var queryItems: [URLQueryItem] {
         [URLQueryItem(name: "udid", value: identifier)]
             + (deviceSetPath.map { [URLQueryItem(name: "deviceSetPath", value: $0)] } ?? [])
@@ -29,11 +36,11 @@ public struct SimulatorDeviceIdentifier: Hashable, Codable, Sendable, Comparable
 }
 
 extension SimulatorDevice {
-    package var identity: SimulatorDeviceIdentifier { SimulatorDeviceIdentifier(identifier, deviceSetPath: deviceSetPath) }
+    package var identity: SimulatorDeviceIdentifier { SimulatorDeviceIdentifier(identifier, resolvedDeviceSetPath: deviceSetPath) }
 }
 
 extension SimulatorDeviceRecord {
-    package var identity: SimulatorDeviceIdentifier { SimulatorDeviceIdentifier(identifier, deviceSetPath: deviceSetPath) }
+    package var identity: SimulatorDeviceIdentifier { SimulatorDeviceIdentifier(identifier, resolvedDeviceSetPath: deviceSetPath) }
     package var simulatorState: SimulatorDeviceState { SimulatorDeviceState(rawValue: state) ?? .unknown }
     package var family: SimulatorDeviceFamily { SimulatorDeviceFamily(rawValue: productFamily) ?? .unknown }
 }

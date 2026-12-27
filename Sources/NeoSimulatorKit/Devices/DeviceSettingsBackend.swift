@@ -12,7 +12,7 @@ extension InventoryDevice {
 
     var settingsPreferenceIdentifier: String {
         switch self {
-        case .simulator(let device): SimulatorDeviceIdentifier(device.identifier, deviceSetPath: device.deviceSetPath).preferenceIdentifier
+        case .simulator(let device): SimulatorDeviceIdentifier(device.identifier, resolvedDeviceSetPath: device.deviceSetPath).preferenceIdentifier
         case .remote(let device): "coredevice:\(device.identifier)"
         }
     }

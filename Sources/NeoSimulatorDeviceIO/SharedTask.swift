@@ -7,7 +7,7 @@ import Foundation
 package final class SharedTask<Value: Sendable> {
     private let name: String
     private let operation: @MainActor () async throws -> Value
-    private var isStarted = false
+    private var execution: Task<Void, Never>?
     private var result: Result<Value, any Error>?
     private var waiters: [UUID: CheckedContinuation<Value, any Error>] = [:]
 
@@ -38,13 +38,15 @@ package final class SharedTask<Value: Sendable> {
         }
     }
 
+    fileprivate func cancel() { execution?.cancel() }
+
     private func start() {
-        guard !isStarted else { return }
-        isStarted = true
-        Task { [self] in
+        guard execution == nil else { return }
+        execution = Task { [self] in
             let result: Result<Value, any Error>
             do { result = .success(try await operation()) } catch { result = .failure(error) }
             self.result = result
+            execution = nil
             let waiting = waiters.values
             waiters.removeAll()
             for waiter in waiting { waiter.resume(with: result) }
@@ -56,27 +58,32 @@ package final class SharedTask<Value: Sendable> {
     }
 }
 
-/// Shares worker reads and retains the last successful value.
 /// Requests during a read coalesce into one subsequent read. Caller cancellation or timeout
-/// does not stop the channel's work; failed reads preserve the cached value.
+/// ends only that wait. Failed reads preserve the last successful value.
 @MainActor
-package final class CoalescedChannelRead<Value: Sendable> {
+package final class CoalescedRead<Value: Sendable> {
     package private(set) var latest: Value?
     /// Called with each value as it is read, before those who asked for it get it.
     package var onRead: (@MainActor (Value) -> Void)?
-    private let channel: SimulatorDeviceChannel
     private let operation: String
-    private let limit: Duration
-    private let read: @Sendable () throws -> Value
+    private let read: @MainActor () async throws -> Value
     private var running: SharedTask<Value>?
     private var next: SharedTask<Value>?
 
-    package init(channel: SimulatorDeviceChannel, operation: String, limit: Duration,
-                 read: @escaping @Sendable () throws -> Value) {
-        self.channel = channel
+    package init(_ operation: String, read: @escaping @MainActor () async throws -> Value) {
         self.operation = operation
-        self.limit = limit
         self.read = read
+    }
+
+    package convenience init(channel: SimulatorDeviceChannel, operation: String, limit: Duration,
+                             read: @escaping @Sendable () throws -> Value) {
+        self.init(operation) { try await channel.read(operation, limit: limit, read) }
+    }
+
+    /// Cancels the owner's outstanding reads when the owner shuts down.
+    package func cancel() {
+        running?.cancel()
+        next?.cancel()
     }
 
     /// Returns a value read after this call began. `limit` ends only this caller's wait.
@@ -89,22 +96,24 @@ package final class CoalescedChannelRead<Value: Sendable> {
         } else if let running {
             shared = SharedTask(operation) { [self] in
                 _ = try? await running.value()
-                return try await readOnChannel()
+                return try await performRead()
             }
             next = shared
         } else {
-            shared = SharedTask(operation) { [self] in try await readOnChannel() }
+            shared = SharedTask(operation) { [self] in try await performRead() }
             running = shared
         }
         return try await shared.value(limit: limit)
     }
 
-    private func readOnChannel() async throws -> Value {
+    private func performRead() async throws -> Value {
         defer {
             running = next
             next = nil
         }
-        let value = try await channel.read(operation, limit: limit, read)
+        try Task.checkCancellation()
+        let value = try await read()
+        try Task.checkCancellation()
         latest = value
         onRead?(value)
         return value

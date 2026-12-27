@@ -32,6 +32,12 @@ package final class CoreSimulatorInterface: @unchecked Sendable {
         return try await CoreDeviceRuntime.preparedValue(of: task)
     }
 
+    fileprivate func openDeviceSet(_ location: DeviceSetLocation, in context: AnyObject) throws -> AnyObject {
+        guard let path = location.path else { return try unsafe defaultDeviceSet.unsafeInvoke(on: context) }
+        try location.checkCurrent()
+        return try unsafe deviceSetWithPath.unsafeInvoke(on: context, path)
+    }
+
     let serviceClass: AnyClass
     let sharedContext: NativeObjCMethod<AnyObject, String>
     let defaultDeviceSet: NativeObjCMethod<AnyObject>
@@ -48,7 +54,7 @@ package final class CoreSimulatorInterface: @unchecked Sendable {
     fileprivate let devicePairsByUUID: NativeObjCMethod<NSDictionary>
     fileprivate let removeDevice: NativeObjCMethod<Void, AnyObject>
     fileprivate let removeDevicePair: NativeObjCMethod<Void, AnyObject>
-    fileprivate let deviceSetWithPath: NativeObjCMethod<AnyObject, String>
+    private let deviceSetWithPath: NativeObjCMethod<AnyObject, String>
     fileprivate let setPath: NativeObjCMethod<String?>
     fileprivate let supportedDeviceTypes: NativeObjCMethod<[AnyObject]>
     fileprivate let supportedRuntimes: NativeObjCMethod<[AnyObject]>
@@ -758,7 +764,7 @@ package struct SimulatorDeviceRecord: Sendable {
         state = try unsafe interface.guest.state.unsafeInvoke(on: object)
     }
 
-    /// A booted iPhone that no SimDevice stands behind: see ``SimulatorDeviceSet/shared(interface:developerDirectory:path:listing:)``.
+    /// A booted iPhone that no SimDevice stands behind: see ``SimulatorDeviceSet/shared(interface:address:listing:)``.
     init(listed identifier: String, deviceSetPath: String?) {
         self.identifier = identifier
         self.deviceSetPath = deviceSetPath
@@ -1225,18 +1231,18 @@ package struct LocationScenario: Equatable, Sendable {
 /// Owns one developer directory's device set and its cached records.
 ///
 /// Opening, listing, and state reads run on the set's channel worker. Cached values stay
-/// readable during blocked calls; ``CoalescedChannelRead`` shares refreshes.
+/// readable during blocked calls; ``CoalescedRead`` shares refreshes.
 /// The set creates a ``SimulatorDevice`` only when guest access is requested.
 @MainActor
 package final class SimulatorDeviceSet {
     private static var sets: [DeviceSetAddress: SimulatorDeviceSet] = [:]
 
+    package typealias Listing = @Sendable (_ deviceSetPath: String?) throws -> [SimulatorDeviceRecord]
+
     /// Returns the set owner; native opening is deferred to its first worker request.
-    /// `listing` overrides reported identifiers for a newly created owner, leaving other native
-    /// behavior intact.
-    package static func shared(interface: CoreSimulatorInterface, developerDirectory: String,
-                               path: String? = nil, listing: [String]? = nil) -> SimulatorDeviceSet {
-        let address = DeviceSetAddress(developerDirectory: developerDirectory, path: path)
+    /// `listing` overrides device reads for a newly created owner, leaving native observation intact.
+    package static func shared(interface: CoreSimulatorInterface, address: DeviceSetAddress,
+                               listing: Listing? = nil) -> SimulatorDeviceSet {
         if let set = sets[address] { return set }
         let set = SimulatorDeviceSet(interface: interface, address: address, listing: listing)
         sets[address] = set
@@ -1244,18 +1250,26 @@ package final class SimulatorDeviceSet {
     }
 
     /// The owner of the default set of `xcodeURL`, or of the set at `path`, after loading CoreSimulator.
-    package static func load(xcodeURL: URL, path: String? = nil) async throws -> SimulatorDeviceSet {
-        shared(interface: try await .load(),
-               developerDirectory: xcodeURL.appendingPathComponent("Contents/Developer").path, path: path)
+    @concurrent
+    package nonisolated static func load(xcodeURL: URL, path: String? = nil) async throws -> SimulatorDeviceSet {
+        let address = DeviceSetAddress(developerDirectory: xcodeURL.appendingPathComponent("Contents/Developer").path, path: path)
+        return try await shared(interface: .load(), address: address)
     }
 
-    package let address: DeviceSetAddress
+    /// Reopening a captured destination must not follow a newly redirected directory to another set.
+    package nonisolated static func load(xcodeURL: URL, location: DeviceSetLocation) async throws -> SimulatorDeviceSet {
+        let set = try await load(xcodeURL: xcodeURL, path: location.path)
+        try location.requireMatch(set.address.location)
+        return set
+    }
+
+    package nonisolated let address: DeviceSetAddress
     package let channel: SimulatorDeviceChannel
     /// Available devices as the set last reported them, ordered by runtime, type, and name.
     package private(set) var devices: [SimulatorDeviceRecord] = []
     private let interface: CoreSimulatorInterface
     private let native: NativeDeviceSet
-    private let reads: CoalescedChannelRead<[SimulatorDeviceRecord]>
+    private let reads: CoalescedRead<[SimulatorDeviceRecord]>
     /// By uppercased UDID. An entry outlives a failed or abandoned opening, so that a call still running on the device's
     /// worker leaves what it opens for the next request.
     private var clients: [String: DeviceClient] = [:]
@@ -1268,15 +1282,15 @@ package final class SimulatorDeviceSet {
         var temporaryUsers = 0
     }
 
-    private init(interface: CoreSimulatorInterface, address: DeviceSetAddress, listing: [String]?) {
+    private init(interface: CoreSimulatorInterface, address: DeviceSetAddress, listing: Listing?) {
         self.interface = interface
         self.address = address
         let native = NativeDeviceSet(interface: interface, address: address)
         self.native = native
         channel = DeviceIOHub.shared.channel(for: .deviceSet(address))
-        reads = CoalescedChannelRead(channel: channel, operation: "read the device set",
+        reads = CoalescedRead(channel: channel, operation: "read the device set",
                                      limit: DeviceOperationLimit.deviceSet) {
-            try listing?.map { SimulatorDeviceRecord(listed: $0, deviceSetPath: address.path) } ?? native.readDevices()
+            try listing?(address.path) ?? native.readDevices()
         }
         reads.onRead = { [weak self] in self?.publish($0) }
     }
@@ -1295,11 +1309,17 @@ package final class SimulatorDeviceSet {
         }
     }
 
-    /// The set's path, resolved by CoreSimulator.
+    private var openedPath: String?
+
+    /// The set's path is fixed when it opens. Reading it again need not wait behind an unrelated device refresh.
     package func resolvedPath() async throws -> String {
-        try await channel.read("open the device set", limit: DeviceOperationLimit.deviceSet) { [native] in
-            try native.open().path
+        try Task.checkCancellation()
+        if let openedPath { return openedPath }
+        let path = try await channel.read("open the device set", limit: DeviceOperationLimit.deviceSet) { [native] in
+            try native.readPath()
         }
+        openedPath = path
+        return path
     }
 
     /// The creation catalog with every pairing CoreSimulator accepts, which it validates on the same worker.
@@ -1356,7 +1376,7 @@ package final class SimulatorDeviceSet {
     }
 
     private func makeClient(_ key: String) -> NativeDeviceClient {
-        let device = DeviceAddress(identifier: key, deviceSetPath: address.path)
+        let device = DeviceAddress(identifier: key, in: address.location)
         return NativeDeviceClient(identifier: key, address: address, channel: DeviceIOHub.shared.channel(for: .device(device)),
                                   bridge: DeviceIOHub.shared.channel(for: .bridge(device)), interface: interface) {
             [weak self] client, deviceWasDeleted in
@@ -1378,7 +1398,7 @@ package final class SimulatorDeviceSet {
                 clients[key] = nil
                 return nil
             }
-            let screens = DeviceAddress(identifier: key, deviceSetPath: address.path)
+            let screens = DeviceAddress(identifier: key, in: address.location)
             let device = SimulatorDevice(opened, client: client, interface: interface,
                                          screenChannel: DeviceIOHub.shared.channel(for: .screens(screens)))
             clients[key]?.device = device
@@ -1424,14 +1444,14 @@ package final class SimulatorDeviceSet {
         throw DeviceIOError.unavailable("simulator-state-timeout", "The simulator did not finish changing state before the operation deadline.")
     }
 
-    /// Removes a registration once no call holds the worker. The task ends when it has, for whoever has to report it.
-    package func stopObserving(_ token: UInt64) -> Task<Void, Never> {
+    /// Queues removal on the set's worker. The stream finishes when the worker has handled the request.
+    package func stopObserving(_ token: UInt64) -> AsyncStream<Never> {
         let (removal, finished) = AsyncStream.makeStream(of: Never.self)
         channel.cleanUp("stop observing the device set") { [native] in
             native.stopObservingReportingFailure(token)
             finished.finish()
         }
-        return Task { for await _ in removal {} }
+        return removal
     }
 
     package nonisolated func healthChanges() -> AsyncStream<DeviceChannelHealth> { channel.healthChanges() }
@@ -1461,12 +1481,9 @@ package final class SimulatorDeviceLease {
 
 /// CoreSimulator's context and set. Only the worker of the set's channel touches this.
 private final class NativeDeviceSet: @unchecked Sendable {
-    struct Opened {
+    private struct Opened {
         let context: AnyObject
         let object: AnyObject
-        let path: String
-        /// Tool argument; nil for the default device set.
-        let toolPath: String?
     }
 
     private let interface: CoreSimulatorInterface
@@ -1479,27 +1496,26 @@ private final class NativeDeviceSet: @unchecked Sendable {
     }
 
     /// Opens the set once. A call that outlives its caller's wait still leaves it open for the next request.
-    func open() throws -> Opened {
+    private func open() throws -> Opened {
         if let opened { return opened }
         let context = try unsafe interface.sharedContext.unsafeInvoke(
             on: interface.serviceClass as AnyObject, address.developerDirectory)
         // SimServiceContext returns subscribed sets. Subscribing again replays every device's runtime policy.
-        let object: AnyObject
-        if let path = address.path {
-            object = try unsafe interface.deviceSetWithPath.unsafeInvoke(on: context, path)
-        } else {
-            object = try unsafe interface.defaultDeviceSet.unsafeInvoke(on: context)
-        }
-        let path = try unsafe interface.setPath.unsafeInvoke(on: object) ?? address.path ?? ""
-        let opened = Opened(context: context, object: object, path: path, toolPath: address.path == nil ? nil : path)
+        let object = try interface.openDeviceSet(address.location, in: context)
+        let opened = Opened(context: context, object: object)
         self.opened = opened
         return opened
+    }
+
+    func readPath() throws -> String {
+        let opened = try open()
+        return try unsafe interface.setPath.unsafeInvoke(on: opened.object) ?? address.path ?? ""
     }
 
     func readDevices() throws -> [SimulatorDeviceRecord] {
         let opened = try open()
         return try unsafe interface.availableDevices.unsafeInvoke(on: opened.object).compactMap {
-            try SimulatorDeviceRecord($0, deviceSetPath: opened.toolPath, interface: interface)
+            try SimulatorDeviceRecord($0, deviceSetPath: address.path, interface: interface)
         }
     }
 
@@ -1634,7 +1650,7 @@ private final class NativeDeviceClient: @unchecked Sendable {
     private let onEnd: @Sendable (NativeDeviceClient, _ deviceWasDeleted: Bool) -> Void
     private let events: DispatchQueue
     private let connection = Mutex(Connection())
-    private var opened: (context: AnyObject, set: AnyObject, device: AnyObject, toolPath: String?)?
+    private var opened: (context: AnyObject, set: AnyObject, device: AnyObject)?
     /// Set on the worker, and read from the bridge worker too.
     private let isReleased = Atomic(false)
 
@@ -1653,7 +1669,7 @@ private final class NativeDeviceClient: @unchecked Sendable {
     /// Opens once, and what a call opened after its caller stopped waiting stays for the next. Answers nil, with nothing
     /// left open, if the set does not hold the device.
     func open() throws -> OpenedDevice? {
-        if let opened { return try read(opened.device, context: opened.context, toolPath: opened.toolPath) }
+        if let opened { return try read(opened.device, context: opened.context) }
         // A request that was waiting when this client ended belongs to no one who could release what it opened.
         guard !isReleased.load(ordering: .acquiring) else { throw DeviceIOError.unavailable("simulator-runtime", "The device's connection to CoreSimulator ended while it opened.") }
         guard let uuid = NSUUID(uuidString: identifier) else { return nil }
@@ -1670,21 +1686,15 @@ private final class NativeDeviceClient: @unchecked Sendable {
             let ended = ObjectIdentifier(endpoint)
             let handler: CoreSimulatorInterface.ConnectionEndHandler = { [weak self] _ in self?.connectionEnded(ended) }
             try unsafe interface.setConnectionEndHandler.unsafeInvoke(on: context, handler)
-            let object: AnyObject
-            if let path = address.path {
-                object = try unsafe interface.deviceSetWithPath.unsafeInvoke(on: context, path)
-            } else {
-                object = try unsafe interface.defaultDeviceSet.unsafeInvoke(on: context)
-            }
+            let object = try interface.openDeviceSet(address.location, in: context)
             set = object
             try watchForDeletion(uuid, in: object)
-            let toolPath = address.path == nil ? nil : try unsafe interface.setPath.unsafeInvoke(on: object) ?? address.path
             guard let device = try unsafe interface.devicesByUDID.unsafeInvoke(on: object)[uuid],
-                  let read = try read(device as AnyObject, context: context, toolPath: toolPath) else {
+                  let read = try read(device as AnyObject, context: context) else {
                 close(context, set: object)
                 return nil
             }
-            opened = (context, object, device as AnyObject, toolPath)
+            opened = (context, object, device as AnyObject)
             return read
         } catch {
             close(context, set: set)
@@ -1716,8 +1726,8 @@ private final class NativeDeviceClient: @unchecked Sendable {
         }
     }
 
-    private func read(_ device: AnyObject, context: AnyObject, toolPath: String?) throws -> OpenedDevice? {
-        try SimulatorDeviceRecord(device, deviceSetPath: toolPath, interface: interface).map {
+    private func read(_ device: AnyObject, context: AnyObject) throws -> OpenedDevice? {
+        try SimulatorDeviceRecord(device, deviceSetPath: address.path, interface: interface).map {
             OpenedDevice(object: device, context: context, record: $0, logPath: try unsafe interface.logPath.unsafeInvoke(on: device),
                          memoryWarningFilePath: try unsafe interface.memoryWarningFilePath.unsafeInvoke(on: device),
                          dataPath: try unsafe interface.dataPath.unsafeInvoke(on: device))

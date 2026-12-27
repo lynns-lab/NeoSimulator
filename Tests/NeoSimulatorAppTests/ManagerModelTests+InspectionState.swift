@@ -432,7 +432,7 @@ extension ManagerModelTests {
                     pairs: Set<String> = [], capabilities: Set<String> = [feature], available: Bool = true) -> SimulatorHostDevice {
             SimulatorHostDevice(identifier: id, name: id, descriptiveName: id,
                 runtimeIdentifier: "runtime-\(id)", runtimeName: "OS", productFamily: family, state: .shutDown,
-                deviceSetPath: set, deviceTypeIdentifier: "type-\(id)", isAvailable: available,
+                deviceSet: .init(set), deviceTypeIdentifier: "type-\(id)", isAvailable: available,
                 capabilities: capabilities, pairIdentifiers: pairs)
         }
         let phone = device("phone", family: "iPhone")
@@ -757,6 +757,25 @@ extension ManagerModelTests {
         #expect(postures.identifiers == [device.id, device.id])
         await manager.stopDevicePostures()
         #expect(await postureEvents.next() == .stopped(device.id))
+    }
+
+    @Test func aSavedScreenDoesNotFollowARedirectedSimulatorSet() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let first = directory.appendingPathComponent("First")
+        let second = directory.appendingPathComponent("Second")
+        try FileManager.default.createDirectory(at: first, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try FileManager.default.createDirectory(at: second, withIntermediateDirectories: false)
+        let device = SimulatorDeviceIdentifier("test-device", deviceSetPath: first.path)
+        let original = SimulatorScreenRestoration(device: device, xcodeURL: URL(fileURLWithPath: "/Xcode.app", isDirectory: true),
+                                                  presentation: .compact)
+        let url = original.url
+        let id = original.deviceID
+        try FileManager.default.removeItem(at: first)
+        try FileManager.default.createSymbolicLink(at: first, withDestinationURL: second)
+        let restored = try #require(SimulatorScreenRestoration(url: url))
+        #expect(restored == original)
+        #expect(restored.deviceID == id)
     }
 
     @Test func screenRestorationKeepsItsSourceAndPresentation() async throws {

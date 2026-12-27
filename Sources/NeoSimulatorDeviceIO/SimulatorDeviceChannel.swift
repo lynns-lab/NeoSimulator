@@ -1,34 +1,117 @@
+import Darwin
 import Dispatch
 import Foundation
 import os
 import Synchronization
 
+/// The default simulator set or a custom directory resolved when the simulator was selected.
+package struct DeviceSetLocation: Hashable, Sendable {
+    package let path: String?
+
+    package init(_ path: String? = nil) {
+        self.path = path.map { directory in
+            // Resolving a relative URL against its base would collapse .. before following a link.
+            let expanded = directory.hasPrefix("~") ? (directory as NSString).expandingTildeInPath : directory
+            let absolute = expanded.hasPrefix("/") ? expanded : FileManager.default.currentDirectoryPath + "/" + expanded
+            let url = URL(fileURLWithPath: absolute, isDirectory: true)
+            // Selection preserves the path if it cannot yet be read. The launch reports any failure to resolve it.
+            return (try? Self.resolve(url)) ?? url.path
+        }
+    }
+
+    /// Keeps the destination of a previously resolved device, even if the filesystem has changed.
+    package init(resolvedPath: String?) {
+        path = resolvedPath
+    }
+
+    /// Check only when opening the directory again. An existing connection still belongs to its original set.
+    package func checkCurrent() throws {
+        guard let path else { return }
+        let resolved = try Self.resolve(URL(fileURLWithPath: path, isDirectory: true))
+        try requireMatch(DeviceSetLocation(resolvedPath: resolved))
+    }
+
+    func requireMatch(_ other: Self) throws {
+        guard self == other else {
+            throw DeviceIOError.unavailable("simulator-device-set",
+                "The simulator device set has changed. Refresh the device list and select the simulator again.")
+        }
+    }
+
+    package func simctlArguments(_ arguments: [String]) -> [String] {
+        path.map { ["--set", $0] + arguments } ?? arguments
+    }
+
+    /// Foundation leaves the whole path unresolved if the final directory is missing. simctl can create that
+    /// directory, so resolve the deepest existing ancestor before appending the remaining components.
+    private static func resolve(_ url: URL) throws -> String {
+        var prefix = url.path
+        var info = stat()
+        if prefix.contains("/..") {
+            var current = URL(fileURLWithPath: "/", isDirectory: true)
+            for component in url.pathComponents.dropFirst() where component != "." {
+                // A link's parent is the parent of its target. For a missing component, Foundation
+                // can drop the parent itself when standardizing a path such as `/private/Missing/..`.
+                if component == "..", lstat(current.path, &info) != 0 {
+                    let code = errno
+                    guard code == ENOENT else { throw POSIXError(.init(rawValue: code) ?? .EIO) }
+                    current.deleteLastPathComponent()
+                    continue
+                }
+                current.appendPathComponent(component, isDirectory: true)
+                if component == ".." {
+                    guard stat(current.path, &info) == 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
+                    current = current.resolvingSymlinksInPath()
+                }
+            }
+            prefix = current.path
+        }
+        var missing: [String] = []
+        while lstat(prefix, &info) != 0 {
+            let code = errno
+            let parent = (prefix as NSString).deletingLastPathComponent
+            guard code == ENOENT, parent != prefix else { throw POSIXError(.init(rawValue: code) ?? .EIO) }
+            missing.append((prefix as NSString).lastPathComponent)
+            prefix = parent
+        }
+        if info.st_mode & S_IFMT == S_IFLNK, stat(prefix, &info) != 0 {
+            throw POSIXError(.init(rawValue: errno) ?? .EIO)
+        }
+        var resolved = URL(fileURLWithPath: prefix, isDirectory: true).resolvingSymlinksInPath()
+        for component in missing.reversed() where component != "." {
+            resolved.appendPathComponent(component, isDirectory: true)
+        }
+        return resolved.path
+    }
+}
+
 /// A simulator's whole identity: its UDID within the device set that holds it. Every path to the same device
 /// resolves to the same address, and so to the same channel.
 package struct DeviceAddress: Hashable, Sendable {
     package let identifier: String
-    /// Nil denotes the default device set.
-    package let deviceSetPath: String?
+    package let location: DeviceSetLocation
+    package var deviceSetPath: String? { location.path }
 
     package init(identifier: String, deviceSetPath: String?) {
-        self.identifier = identifier.uppercased()
-        self.deviceSetPath = deviceSetPath.map(Self.normalized(path:))
+        self.init(identifier: identifier, in: DeviceSetLocation(deviceSetPath))
     }
 
-    package static func normalized(path: String) -> String {
-        URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path
+    package init(identifier: String, in location: DeviceSetLocation) {
+        self.identifier = identifier.uppercased()
+        self.location = location
     }
 }
 
 /// A device set's whole identity: the developer directory whose CoreSimulator context holds it, and its path.
 package struct DeviceSetAddress: Hashable, Sendable {
     package let developerDirectory: String
-    /// Nil denotes the default device set.
-    package let path: String?
+    package let location: DeviceSetLocation
+    package var path: String? { location.path }
 
     package init(developerDirectory: String, path: String?) {
-        self.developerDirectory = DeviceAddress.normalized(path: developerDirectory)
-        self.path = path.map(DeviceAddress.normalized(path:))
+        self.developerDirectory = URL(fileURLWithPath: developerDirectory, isDirectory: true)
+            .resolvingSymlinksInPath().standardizedFileURL.path
+        location = DeviceSetLocation(path)
     }
 }
 

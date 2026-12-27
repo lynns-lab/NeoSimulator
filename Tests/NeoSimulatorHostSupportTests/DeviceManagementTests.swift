@@ -534,6 +534,17 @@ struct DeviceManagementTests {
         #expect(!commands.contains { $0.arguments.contains("hardware-udid") })
     }
 
+    @Test func managementCannotSubstituteTheSameUDIDFromAnotherSet() async throws {
+        let original = Self.simulator("A", path: "/First")
+        let replacement = Self.simulator("A", path: "/Second")
+        let xcode = URL(fileURLWithPath: "/Xcode.app")
+        await #expect(throws: HostOperationError.self) {
+            _ = try await SimulatorHostController.managementDevice(for: original, xcodeURLs: [xcode]) { _, _ in
+                [replacement]
+            }
+        }
+    }
+
     @Test func managementUsesAnAvailableCatalogAndRetainsUnavailableMetadataTargets() async throws {
         let newer = URL(fileURLWithPath: "/NewerXcode.app")
         let compatible = URL(fileURLWithPath: "/CompatibleXcode.app")
@@ -758,7 +769,7 @@ struct DeviceManagementTests {
                                   features: Set<String> = []) -> SimulatorHostDevice {
         SimulatorHostDevice(identifier: identifier, name: identifier, descriptiveName: identifier,
             runtimeIdentifier: "runtime", runtimeName: "iOS 27.0", productFamily: family, state: state,
-            deviceSetPath: path, isAvailable: isAvailable, capabilities: features, pairIdentifiers: pairIDs)
+            deviceSet: .init(path), isAvailable: isAvailable, capabilities: features, pairIdentifiers: pairIDs)
     }
 
     private static func remote(identifier: String, reality: String, features: [String] = [
@@ -864,8 +875,8 @@ private actor ManagementFixture {
             xcodePath: "/Xcode.app", sessionIdentifier: "session", deviceIdentifiers: [device.inventoryID]) : nil
         if !managementCatalogs.isEmpty {
             let catalogs = managementCatalogs
-            let selected = try await SimulatorHostController.managementDevice(for: device, xcodeURLs: catalogs.map { $0.0 }) { xcode, path in
-                return catalogs.first { $0.0 == xcode }?.1.filter { $0.deviceSetPath == path } ?? []
+            let selected = try await SimulatorHostController.managementDevice(for: device, xcodeURLs: catalogs.map { $0.0 }) { xcode, location in
+                return catalogs.first { $0.0 == xcode }?.1.filter { $0.address.location == location } ?? []
             }
             return DeviceManagementContext(device: selected.device, xcodeURL: selected.xcodeURL, renderer: renderer)
         }

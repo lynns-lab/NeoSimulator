@@ -46,7 +46,10 @@ final class DeviceActions: NSObject {
                 root = URL(fileURLWithPath: try await set.resolvedPath(), isDirectory: true)
             }
             let directory = root.appending(path: simulator.identifier, directoryHint: .isDirectory)
-            _ = try FileManager.default.attributesOfItem(atPath: directory.path)
+            try await performBlockingIO { [location = simulator.address.location] in
+                try location.checkCurrent()
+                _ = try FileManager.default.attributesOfItem(atPath: directory.path)
+            }
             NSWorkspace.shared.activateFileViewerSelecting([directory])
         case .remote(let remote):
             guard let identifier = UUID(uuidString: remote.identifier) else {

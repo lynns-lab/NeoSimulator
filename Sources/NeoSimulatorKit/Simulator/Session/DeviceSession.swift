@@ -271,7 +271,7 @@ extension SimulatorHostDevice {
         self.init(identifier: device.id.identifier, name: device.name, descriptiveName: device.descriptiveName,
                   runtimeIdentifier: device.runtimeIdentifier, runtimeName: device.runtimeName, productFamily: family,
                   state: device.state, ownerXcodeURL: ownerXcodeURL,
-                  deviceSetPath: device.id.deviceSetPath, lastBootDate: device.lastBootDate)
+                  deviceSet: device.id.deviceSet, lastBootDate: device.lastBootDate)
     }
 }
 
@@ -2049,7 +2049,7 @@ package final class DeviceSession {
         let displayID = try display.captureDisplayID
         let recordedDisplay = display
         let start = Task { [self] in
-            let started = try await recordings.start(to: destination, process: { [makeRecordingProcess] in
+            let started = try await recordings.start(to: destination, deviceSet: tools.deviceSet, process: { [makeRecordingProcess] in
                 makeRecordingProcess($0, mask, displayID)
             }) { [weak self] in
                 self?.recording = nil

@@ -322,6 +322,7 @@ package final class ExternalDisplayChanges {
     private var waiting: Change?
     /// What waits for no change to be in flight or waiting.
     private var idleWaits: [@MainActor () -> Void] = []
+    var onIdle: (@MainActor () -> Void)?
     /// The guest's CarPlay session that this host started in the device's
     /// current boot, and the HID service it created.
     private var carPlay = CarPlaySessionState()
@@ -603,7 +604,8 @@ package final class ExternalDisplayChanges {
     }
 
     private func finishIfIdle() {
-        guard !isBusy, !idleWaits.isEmpty else { return }
+        guard !isBusy else { return }
+        onIdle?()
         let waits = idleWaits
         idleWaits = []
         for wait in waits { wait() }

@@ -210,7 +210,7 @@ extension SimulatorHostController {
 
     private static func shutdownSimulator(_ xcode: URL, _ identifier: String, _ path: String?) async throws {
         let output = try await SystemCommandRunner().run(.simctl(
-            xcodeURL: xcode, arguments: ["shutdown", identifier], deviceSetPath: path, policy: .cancellable))
+            xcodeURL: xcode, arguments: ["shutdown", identifier], deviceSet: .init(resolvedPath: path), policy: .cancellable))
         guard output.terminationStatus == 0 else {
             throw HostOperationError.io("device-management", output.stderrText.isEmpty ? output.stdoutText : output.stderrText)
         }
@@ -218,7 +218,7 @@ extension SimulatorHostController {
 
     @concurrent
     private func readManagementPairs(xcode: URL, path: String?) async throws -> Data {
-        let output = try await reads.run(.simctl(xcodeURL: xcode, arguments: ["list", "pairs", "--json"], deviceSetPath: path, policy: .cancellable))
+        let output = try await reads.run(.simctl(xcodeURL: xcode, arguments: ["list", "pairs", "--json"], deviceSet: .init(resolvedPath: path), policy: .cancellable))
         guard output.terminationStatus == 0 else {
             throw HostOperationError.io("device-management", output.stderrText.isEmpty ? output.stdoutText : output.stderrText)
         }
@@ -227,7 +227,7 @@ extension SimulatorHostController {
 
     @concurrent
     private static func runManagementSimctl(_ xcode: URL, _ arguments: [String], _ path: String?) async throws -> Data {
-        let output = try await SystemCommandRunner().run(.simctl(xcodeURL: xcode, arguments: arguments, deviceSetPath: path, policy: .uninterrupted))
+        let output = try await SystemCommandRunner().run(.simctl(xcodeURL: xcode, arguments: arguments, deviceSet: .init(resolvedPath: path), policy: .uninterrupted))
         guard output.terminationStatus == 0 else {
             throw HostOperationError.io("device-management", output.stderrText.isEmpty ? output.stdoutText : output.stderrText)
         }
@@ -431,7 +431,7 @@ package struct DeviceManagementBackend: Sendable {
                     case .clone(let name):
                         let output = try await command(["clone", identifier, name], step: "Cloned")
                         let clone = String(decoding: output, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-                        created = .simulator(udid: clone, deviceSetPath: device.deviceSetPath)
+                        created = .simulator(DeviceAddress(identifier: clone, in: device.address.location))
                     case .start: _ = try await command(["boot", identifier], step: "Started")
                     case .shutdown:
                         return await finishShutdown(resolved, completedSteps: completed)

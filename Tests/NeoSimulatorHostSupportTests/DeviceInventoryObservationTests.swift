@@ -163,7 +163,7 @@ import Testing
         ]
         let simulators = [nil, "/testing"].map { path in
             InventoryDevice.simulator(SimulatorHostDevice(identifier: udid, name: "Phone", descriptiveName: "Phone",
-                runtimeIdentifier: "runtime", runtimeName: "iOS", productFamily: "iPhone", state: .booted, deviceSetPath: path))
+                runtimeIdentifier: "runtime", runtimeName: "iOS", productFamily: "iPhone", state: .booted, deviceSet: .init(path)))
         }
         let snapshot = try await DeviceInventorySnapshot(devices: simulators, issues: []).addingCoreDevices(
             LiveDeviceInventory.readCoreDeviceInventory { records })

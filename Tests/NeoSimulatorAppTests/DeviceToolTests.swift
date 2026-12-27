@@ -88,7 +88,7 @@ struct DeviceToolTests {
             "/Applications/Xcode.app/Contents/Developer", "create", "My Phone", "type", "runtime",
         ])
         try await DeviceTools.pairDevices(watch: "watch", phone: "phone", xcodeURL: xcode,
-                                          deviceSetPath: "/tmp/Devices", simctl: simctl)
+                                          deviceSet: .init("/tmp/Devices"), simctl: simctl)
         #expect(try String(contentsOf: log, encoding: .utf8).split(separator: "\n") == [
             "/Applications/Xcode.app/Contents/Developer", "--set", "/tmp/Devices", "pair", "watch", "phone",
         ])
