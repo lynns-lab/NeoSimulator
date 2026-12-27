@@ -1481,7 +1481,7 @@ struct HostModeControllerTests {
                   isAvailable: true, lastUsedAt: nil, dataPath: nil),
         ], pairs: [])
         let devices = SimulatorDeviceCatalog.devices(in: snapshot)
-        let clones = SimulatorDeviceCatalog.devices(in: snapshot, deviceSetPath: "/custom/XCTestDevices")
+        let clones = SimulatorDeviceCatalog.devices(in: snapshot, deviceSet: .init("/custom/XCTestDevices"))
         #expect(clones.allSatisfy { $0.deviceSetPath == "/custom/XCTestDevices" })
         #expect(devices.allSatisfy { $0.deviceSetPath == nil })
         var reportedFailure = false

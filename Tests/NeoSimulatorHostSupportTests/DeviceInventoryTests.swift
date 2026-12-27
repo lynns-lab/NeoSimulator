@@ -20,7 +20,7 @@ struct DeviceInventoryTests {
             record("unsupported", family: "Other", available: true),
         ], pairs: [.init(identifier: "pair", watch: "watch", phone: "phone", isActive: true)])
         let xcode = URL(fileURLWithPath: "/Applications/Xcode.app")
-        let available = SimulatorDeviceCatalog.devices(in: snapshot, deviceSetPath: "/testing", catalogXcodeURL: xcode)
+        let available = SimulatorDeviceCatalog.devices(in: snapshot, deviceSet: .init("/testing"), catalogXcodeURL: xcode)
         #expect(available.map(\.identifier) == ["phone"])
         let phone = try #require(available.first)
         #expect(phone.activePairedDeviceID == .simulator(udid: "watch", deviceSetPath: "/testing"))
@@ -36,7 +36,7 @@ struct DeviceInventoryTests {
     @Test func everySpellingOfASimulatorIsTheSameIdentity() throws {
         let canonical = DeviceInventoryID.simulator(udid: "ABC-DEF", deviceSetPath: "/tmp/Fixture")
         let device = InventoryDevice.simulator(SimulatorHostDevice(identifier: "abc-def", name: "Fixture", descriptiveName: "Fixture",
-            runtimeIdentifier: "runtime", runtimeName: "iOS", productFamily: "iPhone", state: .booted, deviceSetPath: "/tmp/Fixture/"))
+            runtimeIdentifier: "runtime", runtimeName: "iOS", productFamily: "iPhone", state: .booted, deviceSet: .init("/tmp/Fixture/")))
         let address = DeviceAddress(identifier: "abc-def", deviceSetPath: "/tmp/Fixture")
         let spellings: [DeviceInventoryID] = [
             .simulator(udid: "abc-def", deviceSetPath: "/tmp/Other/../Fixture/"),
@@ -49,6 +49,60 @@ struct DeviceInventoryTests {
         #expect(canonical != .simulator(udid: "ABC-DEF", deviceSetPath: nil))
         // CoreDevice names its own destinations, and they keep the spelling it gave them.
         #expect(DeviceInventoryID.coreDevice("abc-def") != .coreDevice("ABC-DEF"))
+    }
+
+    @Test func missingDirectoriesKeepTheirPhysicalParent() throws {
+        let missing = UUID().uuidString
+        let target = "/private/\(missing)/Devices"
+        try DeviceSetLocation("/private/private").checkCurrent()
+        for prefix in ["/private/\(missing)/..", "/tmp/\(missing)/../..", "/var/\(missing)/../.."] {
+            let set = DeviceSetLocation(prefix + "/\(missing)/Devices")
+            #expect(set.path == target)
+            try set.checkCurrent()
+        }
+    }
+
+    @Test @MainActor func aCatalogEntryKeepsTheDeviceSetItCameFrom() async throws {
+        let directory = try TemporaryTestDirectory()
+        let (first, second, link) = try Self.deviceSets(in: directory)
+        let device = try #require(SimulatorDeviceCatalog.devices(in: Self.catalog(), deviceSet: .init(link.path)).first)
+        let id = DeviceInventoryID.simulator(udid: device.identifier, deviceSetPath: first.path)
+        let session = SimulatorDeviceIdentifier(device.identifier.uppercased(), deviceSetPath: first.path)
+        let connection = XcodeSimulatorConnection(event: .init(processIdentifier: 1, startSeconds: 0, startMicroseconds: 0),
+            deviceIdentifier: device.identifier, xcodeURL: URL(fileURLWithPath: "/Xcode.app"), deviceSetPath: link.path)
+        let preference = SimulatorDeviceIdentifier(device.identifier, deviceSetPath: first.path).preferenceIdentifier
+        let selection = try PropertyListEncoder().encode(Set([id]))
+        let saved = try JSONEncoder().encode(session)
+        let record = SimulatorDeviceRecord(listed: session.identifier, deviceSetPath: session.deviceSetPath)
+        #expect(device.inventoryID == id)
+
+        try FileManager.default.removeItem(at: first)
+        try FileManager.default.createSymbolicLink(at: first, withDestinationURL: second)
+        let next = try #require(SimulatorDeviceCatalog.devices(in: Self.catalog(), deviceSet: .init(link.path)).first)
+        #expect(next.inventoryID == .simulator(udid: device.identifier, deviceSetPath: second.path))
+        #expect(device.inventoryID == id)
+        #expect(connection.deviceID == id)
+        #expect(try PropertyListDecoder().decode(Set<DeviceInventoryID>.self, from: selection) == [id])
+        #expect(try JSONDecoder().decode(SimulatorDeviceIdentifier.self, from: saved) == session)
+        #expect(record.identity == session)
+        #expect(DeviceInventoryID.simulator(session) == id)
+        #expect(device.inventoryID.simulatorIdentifier == session)
+        #expect(InventoryDevice.simulator(device).settingsPreferenceIdentifier == preference)
+
+        let registry = DeviceRegistry()
+        registry.stopReading()
+        registry.apply(DeviceInventorySnapshot(devices: [.simulator(next)], issues: []))
+        let replacement = try #require(registry.device(for: next.inventoryID))
+        let snapshot = SimulatorDeviceSnapshot(id: session, name: device.name, descriptiveName: device.descriptiveName,
+            runtimeIdentifier: device.runtimeIdentifier, runtimeName: device.runtimeName, family: .iPhone,
+            modelName: "Phone", state: .booted, lastBootDate: nil)
+        let presented = registry.presentedModel(of: snapshot, ownerXcodeURL: nil,
+            channel: SimulatorDeviceChannel(scope: .device(device.address)))
+        #expect(registry.device(for: id) === presented)
+        #expect(registry.device(for: next.inventoryID) === replacement)
+        await #expect(throws: DeviceIOError.self) {
+            _ = try await LiveDeviceInventory.xcodeURL(for: device, preferring: connection.xcodeURL, using: CommandReads())
+        }
     }
 
     @Test func anUnclassifiedPairableDeviceRemainsInTheInventory() async throws {
@@ -140,7 +194,7 @@ struct DeviceInventoryTests {
 
     @Test func simulatorInventoryKeepsUnavailableAndOrphanedRuntimesWithoutChangingLaunchCandidates() throws {
         let launchCandidates = SimulatorDeviceCatalog.devices(in: Self.catalog())
-        let inventory = SimulatorDeviceCatalog.devices(in: Self.catalog(), deviceSetPath: "/testing", includeUnavailable: true)
+        let inventory = SimulatorDeviceCatalog.devices(in: Self.catalog(), deviceSet: .init("/testing"), includeUnavailable: true)
         #expect(launchCandidates.map(\.identifier) == ["ready"])
         #expect(Set(inventory.map(\.identifier)) == ["ready", "unavailable", "orphan"])
         #expect(inventory.allSatisfy { $0.deviceSetPath == "/testing" })
@@ -173,7 +227,7 @@ struct DeviceInventoryTests {
             .init(identifier: "active", watch: "unavailable", phone: "ready", isActive: true),
             .init(identifier: "inactive", watch: "orphan", phone: "ready", isActive: false),
         ])
-        let devices = SimulatorDeviceCatalog.devices(in: catalog, deviceSetPath: "/testing", includeUnavailable: true)
+        let devices = SimulatorDeviceCatalog.devices(in: catalog, deviceSet: .init("/testing"), includeUnavailable: true)
         let phone = try #require(devices.first { $0.identifier == "ready" })
         let watch = try #require(devices.first { $0.identifier == "unavailable" })
         #expect(phone.activePairedDeviceID == .simulator(udid: watch.identifier, deviceSetPath: "/testing"))
@@ -195,9 +249,9 @@ struct DeviceInventoryTests {
         let reads = CommandReads()
         let command = try held.command(then: "", policy: .cancellable)
         let reading = Task {
-            return try await SimulatorInventoryReader(installations: [URL(fileURLWithPath: "/Applications/Xcode.app")], testingDeviceSetPath: nil) { xcode, path in
+            return try await SimulatorInventoryReader(installations: [URL(fileURLWithPath: "/Applications/Xcode.app")]) { xcode, location in
                 _ = try await reads.run(command)
-                return SimulatorDeviceCatalog.devices(in: Self.catalog(), deviceSetPath: path, includeUnavailable: true, catalogXcodeURL: xcode)
+                return SimulatorDeviceCatalog.devices(in: Self.catalog(), deviceSet: location, includeUnavailable: true, catalogXcodeURL: xcode)
             }.read()
         }
         let identifier = try #require(try await held.waitUntilStarted(1).first)
@@ -250,10 +304,10 @@ struct DeviceInventoryTests {
     @Test func testingCatalogFailurePreservesNormalDevicesAndReportsItsExactSource() async throws {
         let newer = URL(fileURLWithPath: "/Applications/Xcode-New.app")
         let older = URL(fileURLWithPath: "/Applications/Xcode-Old.app")
-        let snapshot = try await SimulatorInventoryReader(installations: [newer, older], testingDeviceSetPath: "/testing") { xcode, path in
-            if xcode == newer, path != nil { throw DeviceIOError.io("testing-inventory", "fixture testing set unavailable") }
-            let catalog = Self.catalog(watchAvailable: xcode == older && path == nil)
-            return SimulatorDeviceCatalog.devices(in: catalog, deviceSetPath: path, includeUnavailable: true, catalogXcodeURL: xcode)
+        let snapshot = try await SimulatorInventoryReader(installations: [newer, older], testingDeviceSet: .init("/testing")) { xcode, location in
+            if xcode == newer, location.path != nil { throw DeviceIOError.io("testing-inventory", "fixture testing set unavailable") }
+            let catalog = Self.catalog(watchAvailable: xcode == older && location.path == nil)
+            return SimulatorDeviceCatalog.devices(in: catalog, deviceSet: location, includeUnavailable: true, catalogXcodeURL: xcode)
         }.read()
         #expect(snapshot.devices.count == 6)
         #expect(Set(snapshot.devices.map(\.id)).count == 6)
@@ -279,12 +333,12 @@ struct DeviceInventoryTests {
     func simulatorBootIdentitySurvivesInventoryJoinsAndReadFailures(fails: Bool) async throws {
         let xcode = URL(fileURLWithPath: "/Applications/Xcode.app")
         let boot = Date(timeIntervalSinceReferenceDate: 400)
-        let snapshot = try await SimulatorInventoryReader(installations: [xcode], testingDeviceSetPath: nil,
+        let snapshot = try await SimulatorInventoryReader(installations: [xcode],
             readBootDates: { _, _ in
                 if fails { throw DeviceIOError.io("boot-identity", "unavailable") }
                 return ["ready": boot, "unavailable": boot]
-            }, readCatalog: { xcode, path in
-                SimulatorDeviceCatalog.devices(in: Self.catalog(), deviceSetPath: path, includeUnavailable: true, catalogXcodeURL: xcode)
+            }, readCatalog: { xcode, location in
+                SimulatorDeviceCatalog.devices(in: Self.catalog(), deviceSet: location, includeUnavailable: true, catalogXcodeURL: xcode)
             }).read()
         let joined = try await snapshot.addingCoreDevices(
             LiveDeviceInventory.readCoreDeviceInventory { [] })
@@ -300,16 +354,39 @@ struct DeviceInventoryTests {
         #expect(!joined.retains([.simulators(xcodeURL: xcode, deviceSetPath: nil)]))
     }
 
+    @Test func bootDatesComeFromTheSetThatSuppliedTheCatalog() async throws {
+        let directory = try TemporaryTestDirectory()
+        let (first, second, link) = try Self.deviceSets(in: directory)
+        let boot = Date(timeIntervalSinceReferenceDate: 400)
+        let xcode = URL(fileURLWithPath: "/Xcode.app")
+        let snapshot = try await SimulatorInventoryReader(installations: [xcode], testingDeviceSet: .init(link.path),
+            readBootDates: { _, location in
+                guard location.path != nil else { return [:] }
+                return ["ready": location == DeviceSetLocation(first.path) ? boot : boot.addingTimeInterval(10)]
+            }, readCatalog: { _, location in
+                let catalog = SimulatorDeviceCatalog.devices(in: Self.catalog(), deviceSet: location)
+                if location.path != nil {
+                    try FileManager.default.removeItem(at: link)
+                    try FileManager.default.createSymbolicLink(at: link, withDestinationURL: second)
+                }
+                return catalog
+            }).read()
+        let id = DeviceInventoryID.simulator(udid: "ready", deviceSetPath: first.path)
+        let item = try #require(snapshot.devices.first { $0.id == id })
+        guard case .simulator(let device) = item else { Issue.record("Expected a simulator"); return }
+        #expect(device.lastBootDate == boot)
+    }
+
     @Test func aLaterCatalogSuppliesTheBootDateWithoutReplacingTheChosenDevice() async throws {
         let first = URL(fileURLWithPath: "/Applications/First.app")
         let second = URL(fileURLWithPath: "/Applications/Second.app")
         let boot = Date(timeIntervalSinceReferenceDate: 400)
-        let snapshot = try await SimulatorInventoryReader(installations: [first, second], testingDeviceSetPath: nil,
+        let snapshot = try await SimulatorInventoryReader(installations: [first, second],
             readBootDates: { xcode, _ in
                 if xcode == first { throw DeviceIOError.io("boot-identity", "unavailable") }
                 return ["ready": boot]
-            }, readCatalog: { xcode, path in
-                SimulatorDeviceCatalog.devices(in: Self.catalog(), deviceSetPath: path, includeUnavailable: true, catalogXcodeURL: xcode)
+            }, readCatalog: { xcode, location in
+                SimulatorDeviceCatalog.devices(in: Self.catalog(), deviceSet: location, includeUnavailable: true, catalogXcodeURL: xcode)
             }).read()
         let item = try #require(snapshot.devices.first { $0.id == .simulator(udid: "ready", deviceSetPath: nil) })
         guard case .simulator(let device) = item else { Issue.record("Expected a simulator"); return }
@@ -320,7 +397,7 @@ struct DeviceInventoryTests {
         SimulatorHostDevice(identifier: identifier, name: "Simulator Name", descriptiveName: "Simulator Name — iOS 27.0",
             runtimeIdentifier: "runtime", runtimeName: "iOS 27.0", productFamily: "iPhone", state: .booted,
             ownerXcodeURL: URL(fileURLWithPath: "/Applications/Xcode.app"),
-            catalogXcodeURL: URL(fileURLWithPath: "/Applications/Catalog Xcode.app"), deviceSetPath: path, modelIdentifier: "iPhone99,2",
+            catalogXcodeURL: URL(fileURLWithPath: "/Applications/Catalog Xcode.app"), deviceSet: .init(path), modelIdentifier: "iPhone99,2",
             deviceTypeIdentifier: "phone-type")
     }
 
@@ -348,6 +425,15 @@ struct DeviceInventoryTests {
         CoreDeviceInventoryRecord(identifier: "coredevice-only-simulator", udid: "coredevice-only-simulator",
             reality: "simulated", osBuild: "24B114")
     ]
+
+    private static func deviceSets(in directory: TemporaryTestDirectory) throws -> (URL, URL, URL) {
+        let first = directory.url.appendingPathComponent("First")
+        let second = directory.url.appendingPathComponent("Second")
+        let link = directory.url.appendingPathComponent("Current")
+        for set in [first, second] { try FileManager.default.createDirectory(at: set, withIntermediateDirectories: false) }
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: first)
+        return (first, second, link)
+    }
 
     private static func catalog(
         watchAvailable: Bool = false, dataPath: String? = nil,

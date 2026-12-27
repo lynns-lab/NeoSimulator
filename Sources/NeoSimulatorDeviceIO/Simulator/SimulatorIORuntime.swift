@@ -41,9 +41,8 @@ package final class SimulatorIORuntime {
     }
 
     /// The owner of the default device set, or of the set at `path`.
-    package func openDeviceSet(at path: String? = nil, listing: [String]? = nil) -> SimulatorDeviceSet {
-        SimulatorDeviceSet.shared(
-            interface: coreSimulator,
-            developerDirectory: xcodeURL.appendingPathComponent("Contents/Developer").path, path: path, listing: listing)
+    package func openDeviceSet(at path: String? = nil, listing: SimulatorDeviceSet.Listing? = nil) -> SimulatorDeviceSet {
+        let address = DeviceSetAddress(developerDirectory: xcodeURL.appendingPathComponent("Contents/Developer").path, path: path)
+        return SimulatorDeviceSet.shared(interface: coreSimulator, address: address, listing: listing)
     }
 }

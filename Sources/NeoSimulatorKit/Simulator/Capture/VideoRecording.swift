@@ -22,8 +22,8 @@ package final class VideoRecording {
     private var forcedError: Error?
 
     /// Launches `process` on `lane`, because launching waits for the system to read its executable.
-    package init(process: Process, startupTimeout: Duration = DeviceOperationLimit.recordingStart,
-                 lane: any CaptureLane = BlockingIOLane()) async throws {
+    package init(process: Process, deviceSet: DeviceSetLocation = .init(),
+                 startupTimeout: Duration = DeviceOperationLimit.recordingStart, lane: any CaptureLane = BlockingIOLane()) async throws {
         self.process = process
         let pipe = Pipe()
         process.standardInput = FileHandle.nullDevice
@@ -34,8 +34,12 @@ package final class VideoRecording {
             continuation.yield(.exited(process.terminationStatus, process.terminationReason))
         }
         let launching = process
-        do { try await lane.run { try launching.run() } }
-        catch { process.terminationHandler = nil; continuation.finish(); throw error }
+        do {
+            try await lane.run {
+                try deviceSet.checkCurrent()
+                try launching.run()
+            }
+        } catch { process.terminationHandler = nil; continuation.finish(); throw error }
         pipe.fileHandleForReading.readabilityHandler = { handle in
             let data = handle.availableData
             if data.isEmpty {
@@ -172,8 +176,8 @@ package final class RecordingStore {
 
     /// Reserves the destination, then creates its temporary file and launches the process away from the caller.
     /// The entry exists from the reservation on, so that quitting waits for a recording that is still launching.
-    package func start(to destination: Destination, process: @MainActor (URL) -> Process,
-               onFinished: @escaping @MainActor () -> Void) async throws -> VideoRecording {
+    package func start(to destination: Destination, deviceSet: DeviceSetLocation = .init(),
+                       process: @MainActor (URL) -> Process, onFinished: @escaping @MainActor () -> Void) async throws -> VideoRecording {
         try checkNotFinishing()
         let identifier = UUID()
         let temporary: URL, chosenFile: URL?, destinationKey: String?
@@ -207,7 +211,7 @@ package final class RecordingStore {
             throw thrown
         }
         do {
-            recording = try await VideoRecording(process: process(temporary), lane: lane)
+            recording = try await VideoRecording(process: process(temporary), deviceSet: deviceSet, lane: lane)
         } catch {
             let thrown = failedStart(await CaptureFile.removing(temporary, after: error, lane: lane))
             remove(identifier)

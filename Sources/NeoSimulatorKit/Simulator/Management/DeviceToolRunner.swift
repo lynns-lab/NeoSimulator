@@ -8,11 +8,12 @@ package final class DeviceToolRunner {
     private var current: Task<CommandOutput, any Error>?
 
     package func run(_ executable: URL, arguments: [String], environment: [String: String] = [:],
-                     policy: CommandPolicy = .deviceTool) async throws -> Data {
+                     deviceSet: DeviceSetLocation = .init(), policy: CommandPolicy = .deviceTool) async throws -> Data {
         try Task.checkCancellation()
         guard current == nil else { throw SimulatorError.operation("Another device operation is in progress") }
         let command = SystemCommand(executable: executable, arguments: arguments,
-                                    environment: ProcessInfo.processInfo.environment.merging(environment) { _, new in new }, policy: policy)
+                                    environment: ProcessInfo.processInfo.environment.merging(environment) { _, new in new },
+                                    deviceSet: deviceSet, policy: policy)
         let task = Task { try await SystemCommandRunner().run(command) }
         current = task
         defer { current = nil }
@@ -47,8 +48,8 @@ package final class DeviceTools {
     package static let simctl = DeviceToolPaths.simctl
     package static let devicectl = DeviceToolPaths.devicectl
     package let identifier: String
-    /// The device's set when it is not the default set.
-    package let deviceSetPath: String?
+    package let deviceSet: DeviceSetLocation
+    package var deviceSetPath: String? { deviceSet.path }
     package let environment: [String: String]
     private let simctlURL: URL
     private let devicectlURL: URL
@@ -56,7 +57,7 @@ package final class DeviceTools {
     private let lookUp: (@MainActor (String) async throws -> UInt32)?
     private var guestOrientation: GuestDeviceOrientation?
 
-    /// `deviceSetPath` selects a custom set for simctl; devicectl cannot address it.
+    /// `deviceSetPath` is the resolved path captured by the device. Only simctl can target custom sets.
     /// Executable arguments allow test substitution.
     package init(identifier: String, xcodeURL: URL, deviceSetPath: String? = nil, simctl: URL = DeviceTools.simctl,
          devicectl: URL = DeviceTools.devicectl, lookUp: (@MainActor (String) async throws -> UInt32)? = nil) throws {
@@ -70,32 +71,29 @@ package final class DeviceTools {
         }
         self.identifier = identifier
         self.lookUp = lookUp
-        self.deviceSetPath = deviceSetPath
+        deviceSet = DeviceSetLocation(resolvedPath: deviceSetPath)
         environment = ["DEVELOPER_DIR": developerDirectory]
     }
 
-    /// Creates a device in the default device set, or in the set at
-    /// `deviceSetPath`, and returns its identifier.
+    /// Creates a device in the selected set and returns its identifier.
     package static func createDevice(named name: String, deviceType: String, runtime: String, xcodeURL: URL,
-                             deviceSetPath: String? = nil, simctl: URL = DeviceTools.simctl) async throws -> String {
+                             deviceSet: DeviceSetLocation = .init(), simctl: URL = DeviceTools.simctl) async throws -> String {
         let output = try await run(simctl, ["create", name, deviceType, runtime], xcodeURL: xcodeURL,
-                                   deviceSetPath: deviceSetPath)
+                                   deviceSet: deviceSet)
         return String(decoding: output, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    /// Pairs a watch with a phone, both in the default device set or in the
-    /// set at `deviceSetPath`.
-    package static func pairDevices(watch: String, phone: String, xcodeURL: URL, deviceSetPath: String? = nil,
+    /// Pairs a watch with a phone in the selected set.
+    package static func pairDevices(watch: String, phone: String, xcodeURL: URL, deviceSet: DeviceSetLocation = .init(),
                             simctl: URL = DeviceTools.simctl) async throws {
-        _ = try await run(simctl, ["pair", watch, phone], xcodeURL: xcodeURL, deviceSetPath: deviceSetPath)
+        _ = try await run(simctl, ["pair", watch, phone], xcodeURL: xcodeURL, deviceSet: deviceSet)
     }
 
     private static func run(_ simctl: URL, _ arguments: [String], xcodeURL: URL,
-                            deviceSetPath: String?) async throws -> Data {
+                            deviceSet: DeviceSetLocation) async throws -> Data {
         try await DeviceToolRunner().run(
-            simctl, arguments: (deviceSetPath.map { ["--set", $0] } ?? []) + arguments,
-            environment: ["DEVELOPER_DIR": xcodeURL.appendingPathComponent("Contents/Developer").path],
-            policy: .deviceLifecycleTool)
+            simctl, arguments: arguments, environment: ["DEVELOPER_DIR": xcodeURL.appendingPathComponent("Contents/Developer").path],
+            deviceSet: deviceSet, policy: .deviceLifecycleTool)
     }
 
     package func boot() async throws {
@@ -203,8 +201,8 @@ package final class DeviceTools {
     package func recordingProcess(to url: URL, mask: ScreenMask, codec: VideoCodec, displayID: UInt32? = nil) -> Process {
         let process = Process()
         process.executableURL = simctlURL
-        process.arguments = simctlSet + ["io", identifier, "recordVideo", "--codec=\(codec.rawValue)",
-                                         "--mask=\(mask.rawValue)", "--force"] + (displayID.map { ["--display=\($0)"] } ?? []) + [url.path]
+        let options = ["io", identifier, "recordVideo", "--codec=\(codec.rawValue)", "--mask=\(mask.rawValue)", "--force"]
+        process.arguments = deviceSet.simctlArguments(options + (displayID.map { ["--display=\($0)"] } ?? []) + [url.path])
         process.environment = ProcessInfo.processInfo.environment.merging(environment) { _, new in new }
         return process
     }
@@ -217,8 +215,7 @@ package final class DeviceTools {
     private func bootTool() async throws -> Data {
         try await simctl(["boot", identifier], policy: .deviceLifecycleTool)
     }
-    private var simctlSet: [String] { deviceSetPath.map { ["--set", $0] } ?? [] }
     private func simctl(_ arguments: [String], policy: CommandPolicy = .deviceTool) async throws -> Data {
-        try await runner.run(simctlURL, arguments: simctlSet + arguments, environment: environment, policy: policy)
+        try await runner.run(simctlURL, arguments: arguments, environment: environment, deviceSet: deviceSet, policy: policy)
     }
 }

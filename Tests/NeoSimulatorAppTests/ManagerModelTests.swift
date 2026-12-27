@@ -155,7 +155,7 @@ struct ManagerModelTests {
                            lastUsedAt: Date? = nil, lastBootDate: Date? = nil, createdAt: Date? = nil) -> InventoryDevice {
         .simulator(SimulatorHostDevice(identifier: "same-udid", name: name, descriptiveName: name,
             runtimeIdentifier: "test-runtime", runtimeName: "iOS", productFamily: "iPhone", state: state,
-            deviceSetPath: deviceSet, lastUsedAt: lastUsedAt, lastBootDate: lastBootDate, createdAt: createdAt, capabilities: ["com.apple.dt.coredevice.device.shutdown"]))
+            deviceSet: .init(deviceSet), lastUsedAt: lastUsedAt, lastBootDate: lastBootDate, createdAt: createdAt, capabilities: ["com.apple.dt.coredevice.device.shutdown"]))
     }
 
     func settings(appearance: DeviceAppearance, contentSize: DeviceContentSize? = nil) -> SimulatorDeviceSettings {

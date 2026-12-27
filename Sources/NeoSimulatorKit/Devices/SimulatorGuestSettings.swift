@@ -18,7 +18,7 @@ package final class SimulatorGuestSettings {
     private func selectedDevice() async throws -> SimulatorDevice {
         let set: SimulatorDeviceSet
         if let deviceSet { set = deviceSet } else {
-            set = try await SimulatorDeviceSet.load(xcodeURL: xcodeURL, path: source.deviceSetPath)
+            set = try await SimulatorDeviceSet.load(xcodeURL: xcodeURL, location: source.address.location)
             deviceSet = set
         }
         guard let device = try await set.client(withIdentifier: source.identifier) else {

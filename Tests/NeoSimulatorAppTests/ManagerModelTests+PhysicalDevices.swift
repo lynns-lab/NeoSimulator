@@ -302,6 +302,24 @@ extension ManagerModelTests {
         #expect(Set(recent.devices.prefix(4).map(\.id)) == Set(grouped.sections[0].devices.map(\.id)))
     }
 
+    @Test func showInFinderReportsARedirectedSimulatorSetBeforeLookingUpTheDirectory() async throws {
+        let files = FileManager.default
+        let root = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let previous = root.appendingPathComponent("First")
+        let replacement = root.appendingPathComponent("Second")
+        try files.createDirectory(at: previous, withIntermediateDirectories: true)
+        defer { try? files.removeItem(at: root) }
+        try files.createDirectory(at: replacement, withIntermediateDirectories: false)
+        let device = simulator(deviceSet: previous.path)
+        let manager = SimulatorManagerModel(source: ManagerModelSource(devices: [device]))
+        manager.registry.stopReading()
+        let actions = DeviceActions(model: manager, window: nil, liveScreen: { nil })
+        try files.removeItem(at: previous)
+        try files.createSymbolicLink(at: previous, withDestinationURL: replacement)
+        let error = try await #require(throws: DeviceIOError.self) { try await actions.showDeviceInFinder(device) }
+        #expect(error.identifier == "simulator-device-set")
+    }
+
     @Test(arguments: ["Booted", "Shutdown", "paired", "unpaired"])
     func deviceMenusOfferNavigationForSimulatorAndPairingStates(state: String) async throws {
         _ = NSApplication.shared
@@ -635,12 +653,12 @@ extension ManagerModelTests {
         func phone(active: Bool = true, state: SimulatorDeviceState = .booted) -> InventoryDevice {
             .simulator(SimulatorHostDevice(identifier: "phone", name: "Phone", descriptiveName: "Phone",
                 runtimeIdentifier: "runtime", runtimeName: "iOS", productFamily: "iPhone", state: state,
-                deviceSetPath: "/custom", pairIdentifiers: ["pair"], activePairedDeviceID: active ? pairedID : nil))
+                deviceSet: .init("/custom"), pairIdentifiers: ["pair"], activePairedDeviceID: active ? pairedID : nil))
         }
         func watch(_ name: String, set: String? = "/custom") -> InventoryDevice {
             .simulator(SimulatorHostDevice(identifier: "watch", name: name, descriptiveName: name,
                 runtimeIdentifier: "runtime", runtimeName: "watchOS", productFamily: "Apple Watch", state: .shutDown,
-                deviceSetPath: set, pairIdentifiers: ["pair"]))
+                deviceSet: .init(set), pairIdentifiers: ["pair"]))
         }
         let source = ManagerModelSource(devices: [phone(), watch("Companion"), watch("Other Set", set: nil)])
         var events = source.events.makeAsyncIterator()
@@ -670,7 +688,7 @@ extension ManagerModelTests {
         func device(_ id: String, family: String, set: String? = nil, pairs: Set<String> = ["pair"]) -> SimulatorHostDevice {
             SimulatorHostDevice(identifier: id, name: id, descriptiveName: id,
                 runtimeIdentifier: "runtime", runtimeName: family == "Apple Watch" ? "watchOS" : "iOS",
-                productFamily: family, state: .shutDown, deviceSetPath: set,
+                productFamily: family, state: .shutDown, deviceSet: .init(set),
                 deviceTypeIdentifier: "model",
                 capabilities: ["com.apple.coredevice.feature.companiondevicepairing"], pairIdentifiers: pairs)
         }

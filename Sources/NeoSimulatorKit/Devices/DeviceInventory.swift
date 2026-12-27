@@ -220,16 +220,19 @@ package enum LiveDeviceInventory {
     /// A simulator uses the preferred Xcode; installed Xcodes are searched only when there is none.
     @concurrent
     package static func xcodeURL(for simulator: SimulatorHostDevice, preferring preferred: URL?, using reads: CommandReads) async throws -> URL {
-        if let preferred { return preferred }
+        if let preferred {
+            try simulator.address.location.checkCurrent()
+            return preferred
+        }
         let installations = try await XcodeInstallationInspector(reads: reads).discoverXcodes()
         var failures: [any Error] = []
         for installation in installations {
             do {
                 let devices = try await reads.read {
                     try await SimulatorDeviceCatalog.read(xcodeURL: installation.applicationURL,
-                        deviceSetPath: simulator.deviceSetPath, includeUnavailable: true)
+                        deviceSet: simulator.address.location, includeUnavailable: true)
                 }
-                if devices.contains(where: { $0.identifier == simulator.identifier && $0.isAvailable }) { return installation.applicationURL }
+                if devices.contains(where: { $0.inventoryID == simulator.inventoryID && $0.isAvailable }) { return installation.applicationURL }
             } catch is CancellationError { throw CancellationError() }
             catch { failures.append(error) }
         }
@@ -245,19 +248,19 @@ package enum LiveDeviceInventory {
         catch { return DeviceInventorySnapshot(devices: [], issues: [.init(source: .simulators(xcodeURL: nil, deviceSetPath: nil), error: error)]) }
         let testingPath = SimulatorDeviceSets.testingPath().flatMap { FileManager.default.fileExists(atPath: $0) ? $0 : nil }
         return try await SimulatorInventoryReader(
-            installations: installations.map(\.applicationURL), testingDeviceSetPath: testingPath,
-            readBootDates: { xcode, path in
+            installations: installations.map(\.applicationURL), testingDeviceSet: .init(resolvedPath: testingPath),
+            readBootDates: { xcode, location in
                 try await reads.read {
-                    let set = try await SimulatorDeviceSet.load(xcodeURL: xcode, path: path)
+                    let set = try await SimulatorDeviceSet.load(xcodeURL: xcode, location: location)
                     let devices = try await set.refresh()
                     return Dictionary(devices.compactMap { device in
                         device.lastBootDate.map { (device.identifier, $0) }
                     }, uniquingKeysWith: { first, _ in first })
                 }
             },
-            readCatalog: { xcode, path in
+            readCatalog: { xcode, location in
                 try await reads.read {
-                    try await SimulatorDeviceCatalog.read(xcodeURL: xcode, deviceSetPath: path,
+                    try await SimulatorDeviceCatalog.read(xcodeURL: xcode, deviceSet: location,
                         includeUnavailable: true, catalogXcodeURL: xcode)
                 }
             }
@@ -267,23 +270,25 @@ package enum LiveDeviceInventory {
 
 package struct SimulatorInventoryReader {
     package var installations: [URL]
-    package var testingDeviceSetPath: String?
-    package var readBootDates: ((URL, String?) async throws -> [String: Date])? = nil
-    package var readCatalog: (URL, String?) async throws -> [SimulatorHostDevice]
+    package var testingDeviceSet: DeviceSetLocation = .init()
+    package var readBootDates: ((URL, DeviceSetLocation) async throws -> [String: Date])? = nil
+    package var readCatalog: (URL, DeviceSetLocation) async throws -> [SimulatorHostDevice]
 
     package nonisolated(nonsending) func read() async throws -> DeviceInventorySnapshot {
         var devices: [InventoryDevice] = []
         var positions: [DeviceInventoryID: Int] = [:]
         var issues: [DeviceInventoryIssue] = []
         var sources: [DeviceInventoryID: Set<DeviceInventoryIssue.Source>] = [:]
+        var sets = [DeviceSetLocation()]
+        if testingDeviceSet.path != nil { sets.append(testingDeviceSet) }
         for xcode in installations {
-            let paths: [String?] = testingDeviceSetPath.map { [nil, $0] } ?? [nil]
-            for path in paths {
+            for location in sets {
+                let path = location.path
                 do {
-                    let catalog = try await readCatalog(xcode, path)
+                    let catalog = try await readCatalog(xcode, location)
                     var bootDates: [String: Date] = [:]
-                    if catalog.contains(where: { $0.state == .booted }), let readBootDates {
-                        do { bootDates = try await readBootDates(xcode, path) }
+                    if let running = catalog.first(where: { $0.state == .booted }), let readBootDates {
+                        do { bootDates = try await readBootDates(xcode, running.address.location) }
                         catch is CancellationError { throw CancellationError() }
                         catch { issues.append(.init(source: .simulatorBootDates(xcodeURL: xcode, deviceSetPath: path), error: error)) }
                     }
@@ -335,12 +340,12 @@ private extension String {
     var nilIfEmpty: String? { isEmpty ? nil : self }
 }
 
-extension SimulatorHostDevice {
-    package var inventoryID: DeviceInventoryID { .simulator(udid: identifier, deviceSetPath: deviceSetPath) }
-}
-
 package struct SimulatorHostDevice: Sendable, Equatable {
+    /// Catalog and pairing records use the original spelling. The inventory and I/O channels share the resolved address.
     package let identifier: String
+    package let address: DeviceAddress
+    package var inventoryID: DeviceInventoryID { .simulator(address) }
+    package var deviceSetPath: String? { address.deviceSetPath }
     package let name: String
     package let descriptiveName: String
     package let runtimeIdentifier: String
@@ -351,7 +356,6 @@ package struct SimulatorHostDevice: Sendable, Equatable {
     /// The Xcode whose catalog listed this entry as available during an inventory read, if any.
     /// It records where the entry came from; `ownerXcodeURL` remains the renderer that owns the device.
     package let catalogXcodeURL: URL?
-    package let deviceSetPath: String?
     package let modelIdentifier: String?
     /// CoreSimulator's device-type identifier, used with a runtime to validate companion creation.
     package let deviceTypeIdentifier: String?
@@ -369,8 +373,9 @@ package struct SimulatorHostDevice: Sendable, Equatable {
     /// CoreDevice's matching default-set record, including host connection information.
     package private(set) var coreDevice: CoreDeviceInventoryRecord?
 
-    package init(identifier: String, name: String, descriptiveName: String, runtimeIdentifier: String, runtimeName: String, productFamily: String, state: SimulatorDeviceState, ownerXcodeURL: URL? = nil, catalogXcodeURL: URL? = nil, deviceSetPath: String? = nil, modelIdentifier: String? = nil, deviceTypeIdentifier: String? = nil, isAvailable: Bool = true, lastUsedAt: Date? = nil, lastBootDate: Date? = nil, createdAt: Date? = nil, capabilities: Set<String> = [], pairIdentifiers: Set<String> = [], activePairedDeviceID: DeviceInventoryID? = nil, coreDevice: CoreDeviceInventoryRecord? = nil) {
+    package init(identifier: String, name: String, descriptiveName: String, runtimeIdentifier: String, runtimeName: String, productFamily: String, state: SimulatorDeviceState, ownerXcodeURL: URL? = nil, catalogXcodeURL: URL? = nil, deviceSet: DeviceSetLocation = .init(), modelIdentifier: String? = nil, deviceTypeIdentifier: String? = nil, isAvailable: Bool = true, lastUsedAt: Date? = nil, lastBootDate: Date? = nil, createdAt: Date? = nil, capabilities: Set<String> = [], pairIdentifiers: Set<String> = [], activePairedDeviceID: DeviceInventoryID? = nil, coreDevice: CoreDeviceInventoryRecord? = nil) {
         self.identifier = identifier
+        address = DeviceAddress(identifier: identifier, in: deviceSet)
         self.name = name
         self.descriptiveName = descriptiveName
         self.runtimeIdentifier = runtimeIdentifier
@@ -379,7 +384,6 @@ package struct SimulatorHostDevice: Sendable, Equatable {
         self.state = state
         self.ownerXcodeURL = ownerXcodeURL
         self.catalogXcodeURL = catalogXcodeURL
-        self.deviceSetPath = deviceSetPath
         self.modelIdentifier = modelIdentifier
         self.deviceTypeIdentifier = deviceTypeIdentifier
         self.isAvailable = isAvailable
@@ -464,14 +468,14 @@ package struct SimulatorHostFailure: Error, LocalizedError, Sendable {
 
 package enum SimulatorDeviceCatalog {
     @concurrent
-    package static func read(xcodeURL: URL, deviceSetPath: String? = nil, includeUnavailable: Bool = false,
+    package static func read(xcodeURL: URL, deviceSet: DeviceSetLocation = .init(), includeUnavailable: Bool = false,
                              catalogXcodeURL: URL? = nil) async throws -> [SimulatorHostDevice] {
-        let set = try await SimulatorDeviceSet.load(xcodeURL: xcodeURL, path: deviceSetPath)
-        return devices(in: try await set.inventory(), deviceSetPath: deviceSetPath,
+        let set = try await SimulatorDeviceSet.load(xcodeURL: xcodeURL, location: deviceSet)
+        return devices(in: try await set.inventory(), deviceSet: set.address.location,
                        includeUnavailable: includeUnavailable, catalogXcodeURL: catalogXcodeURL)
     }
 
-    package static func devices(in snapshot: SimulatorInventorySnapshot, deviceSetPath: String? = nil,
+    package static func devices(in snapshot: SimulatorInventorySnapshot, deviceSet: DeviceSetLocation = .init(),
                                 includeUnavailable: Bool = false, catalogXcodeURL: URL? = nil) -> [SimulatorHostDevice] {
         let supportedFamilies: Set<String> = ["iPhone", "iPad", "Apple TV", "Apple Watch", "Apple Vision"]
         return snapshot.devices.compactMap { device in
@@ -482,14 +486,14 @@ package enum SimulatorDeviceCatalog {
                 descriptiveName: "\(device.name) — \(device.runtimeName)",
                 runtimeIdentifier: device.runtimeIdentifier, runtimeName: device.runtimeName,
                 productFamily: supported ? device.productFamily : "", state: SimulatorDeviceState(rawValue: device.state) ?? .unknown,
-                catalogXcodeURL: device.isAvailable ? catalogXcodeURL : nil, deviceSetPath: deviceSetPath,
+                catalogXcodeURL: device.isAvailable ? catalogXcodeURL : nil, deviceSet: deviceSet,
                 modelIdentifier: supported ? device.modelIdentifier : nil, deviceTypeIdentifier: device.deviceTypeIdentifier,
                 isAvailable: device.isAvailable, lastUsedAt: device.lastUsedAt,
                 createdAt: device.dataPath.flatMap { path in
                     try? URL(filePath: path).deletingLastPathComponent().resourceValues(forKeys: [.creationDateKey]).creationDate
                 }, pairIdentifiers: Set(pairs.map(\.identifier)),
                 activePairedDeviceID: pairs.first(where: \.isActive).map {
-                    .simulator(udid: $0.watch == device.identifier ? $0.phone : $0.watch, deviceSetPath: deviceSetPath)
+                    .simulator(DeviceAddress(identifier: $0.watch == device.identifier ? $0.phone : $0.watch, in: deviceSet))
                 })
         }.sorted(by: orderedBefore)
     }
@@ -520,13 +524,14 @@ package enum SimulatorDeviceSets {
                            customPath: renderer?.string(forKey: "TestingDeviceSetPath") ?? manager?.string(forKey: "TestingDeviceSetPath"))
     }
 
-    package static func testingPath(showTesting: Bool, customPath: String?, homeURL: URL = FileManager.default.homeDirectoryForCurrentUser) -> String? {
+    package static func testingPath(showTesting: Bool, customPath: String?,
+                                    homeURL: URL = FileManager.default.homeDirectoryForCurrentUser,
+                                    defaultSetPath: String? = nil) -> String? {
         guard showTesting else { return nil }
-        let path = customPath.map { NSString(string: $0).expandingTildeInPath }
-            ?? homeURL.appendingPathComponent("Library/Developer/XCTestDevices").path
-        let url = URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL
-        guard url != homeURL.appendingPathComponent("Library/Developer/CoreSimulator/Devices").resolvingSymlinksInPath().standardizedFileURL else { return nil }
-        return url.path
+        let path = customPath ?? homeURL.appendingPathComponent("Library/Developer/XCTestDevices").path
+        let location = DeviceSetLocation(path)
+        let standard = defaultSetPath ?? homeURL.appendingPathComponent("Library/Developer/CoreSimulator/Devices").path
+        return location == DeviceSetLocation(standard) ? nil : location.path
     }
 }
 

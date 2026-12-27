@@ -136,7 +136,7 @@ package struct LiveDeviceStateSource: DeviceStateSource {
                     throw DeviceDomainError.configuration("device-setting-source", "simctl requires a simulator destination and its developer tools.")
                 }
                 result = try await SystemCommandRunner().run(.simctl(
-                    xcodeURL: xcodeURL, arguments: try settingsArguments(tool, arguments), deviceSetPath: simulator.deviceSetPath, policy: .cancellable))
+                    xcodeURL: xcodeURL, arguments: try settingsArguments(tool, arguments), deviceSet: simulator.address.location, policy: .cancellable))
             } else {
                 result = try await SystemCommandRunner().run(.devicectl(xcodeURL: xcodeURL, arguments: arguments, policy: .cancellable))
             }

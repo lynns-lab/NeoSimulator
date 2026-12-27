@@ -635,7 +635,7 @@ extension SimulatorBackgroundServiceBackend {
     package static func live(device: SimulatorHostDevice, xcodeURL: URL, catalog: BackgroundServiceCatalog) -> Self {
         let simctl = { @Sendable (arguments: [String]) async throws -> CommandOutput in
             try await SystemCommandRunner().run(.simctl(xcodeURL: xcodeURL, arguments: arguments,
-                                                        deviceSetPath: device.deviceSetPath, policy: .backgroundServiceCommand))
+                                                        deviceSet: device.address.location, policy: .backgroundServiceCommand))
         }
         return Self(launchctl: { try await simctl(["spawn", device.identifier, "launchctl"] + $0) },
                     jobPlists: { labels in

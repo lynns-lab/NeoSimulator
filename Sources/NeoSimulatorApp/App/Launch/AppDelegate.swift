@@ -100,9 +100,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func answer(_ request: ControlRequest) async -> ControlResponse {
         await model.logins.answer(request) { [model, screens] login, device in
-            guard let session = screens.simulatorSession(withUDID: device) else {
-                throw SignInRefusal("The simulator’s screen is not open in NeoSimulator.")
-            }
+            let session = try screens.signInSession(withUDID: device)
             try await model.logins.signIn(with: login, on: session, automated: true)
         }
     }
@@ -802,6 +800,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         item.target = target ?? self
         menu.addItem(item)
         return item
+    }
+}
+
+extension DeviceScreens {
+    /// The command names a UDID without a set. Two windows of the same simulator still identify one target.
+    func signInSession(withUDID udid: String) throws(SignInRefusal) -> DeviceSession {
+        let identifier = udid.uppercased()
+        let matches = identifiers.filter { $0.simulatorIdentifier?.identifier == identifier }
+        guard matches.count <= 1 else {
+            throw SignInRefusal("More than one open simulator has this UDID. Close the other simulator’s screens and try again.")
+        }
+        guard let id = matches.first, case .simulator(let controller) = (screen(for: id) ?? compactScreen(for: id))?.controller else {
+            throw SignInRefusal("The simulator’s screen is not open in NeoSimulator.")
+        }
+        return controller.session
     }
 }
 

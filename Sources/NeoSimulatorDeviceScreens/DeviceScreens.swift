@@ -66,7 +66,7 @@ package final class DeviceScreens {
         ) { [weak self] notification in
             let udid = notification.object as? String
             let path = notification.userInfo?["deviceSetPath"] as? String
-            let identifier = udid.map { SimulatorDeviceIdentifier($0, deviceSetPath: path) }
+            let identifier = udid.map { SimulatorDeviceIdentifier($0, resolvedDeviceSetPath: path) }
             MainActor.assumeIsolated {
                 guard let self, let identifier else { return }
                 do {
@@ -268,11 +268,6 @@ package final class DeviceScreens {
         }
     }
 
-    /// The session of the simulator with a UDID, if its screen is open here.
-    package func simulatorSession(withUDID udid: String) -> DeviceSession? {
-        simulatorControllers.map(\.session).first { $0.device.id.identifier.caseInsensitiveCompare(udid) == .orderedSame }
-    }
-
     private var simulatorControllers: [DeviceWindowController] {
         allScreens.compactMap { screen in
             if case .simulator(let controller) = screen.controller { controller } else { nil }
@@ -297,8 +292,7 @@ package final class DeviceScreens {
         if displayXcodeURL != displayURL { displayXcodeURL = displayURL }
         let sourceURL = request.xcodeURL.standardizedFileURL.resolvingSymlinksInPath()
         let screens = try await simulatorScreens(for: sourceURL)
-        guard case .simulator(let udid, let path) = request.deviceID.destination else { return }
-        let identifier = SimulatorDeviceIdentifier(udid, deviceSetPath: path)
+        guard let identifier = request.deviceID.simulatorIdentifier else { return }
         var previousPresentation: SimulatorScreenRestoration.Presentation?
         for (key, previous) in contexts where key.xcodeURL != sourceURL {
             if let screen = previous.screen(for: identifier) {
@@ -326,6 +320,25 @@ package final class DeviceScreens {
             }
             throw error
         }
+    }
+
+    func guestLifetime(compact: Bool) -> ManagedGuestLifetime {
+        ManagedGuestLifetime(windowClosed: { [weak self] device, choice, finishing in
+            guard let self else { return }
+            if compact {
+                Task {
+                    do { try await finishing.value } catch { self.onError?(error) }
+                }
+                return
+            }
+            let keepRunning = choice == .keepRunning
+                || (choice == nil && HostPreferences.defaults.bool(forKey: HostPreferences.detachOnWindowClose))
+            self.model.closeDevice(device.inventoryID, keepingDeviceRunning: keepRunning, after: finishing)
+        }, restart: { [weak self] device, erasing in
+            self?.model.manage(erasing ? .erase : .restart, devices: [device])
+        }, shutDown: { [weak self] device in
+            self?.model.manage(.shutdown, devices: [device])
+        })
     }
 
     private func simulatorScreens(for sourceURL: URL, compact: Bool = false) async throws -> SimulatorScreens {
@@ -357,24 +370,7 @@ package final class DeviceScreens {
         configuration.onHostConflictEnded = { [weak self] context, failure in
             self?.hostTakeovers.end(context, failure: failure)
         }
-        configuration.guestLifetime = ManagedGuestLifetime(windowClosed: { [weak self] device, choice, finishing in
-            guard let self else { return }
-                if compact {
-                    Task {
-                        do { try await finishing.value } catch { self.onError?(error) }
-                    }
-                    return
-                }
-            let keepRunning = choice == .keepRunning
-                || (choice == nil && HostPreferences.defaults.bool(forKey: HostPreferences.detachOnWindowClose))
-            self.model.closeDevice(device.inventoryID, keepingDeviceRunning: keepRunning, after: finishing)
-        }, restart: { [weak self] device, erasing in
-            guard let self, let current = self.model.inventory(for: device.inventoryID) else { return }
-            self.model.manage(erasing ? .erase : .restart, devices: [current])
-        }, shutDown: { [weak self] device in
-            guard let self, let current = self.model.inventory(for: device.inventoryID) else { return }
-            self.model.manage(.shutdown, devices: [current])
-        })
+        configuration.guestLifetime = guestLifetime(compact: compact)
         let created = try await SimulatorContext.load(xcodeURL: sourceURL, configuration: configuration)
         let screens: SimulatorScreens
         do {
@@ -426,9 +422,8 @@ package final class DeviceScreens {
         var prepared: [InventoryDevice] = []
         do {
             for device in devices {
-                guard case .simulator(let simulator) = device, device.supports(action), entries[device.id] != nil,
-                      case .simulator(let udid, let path) = device.id.destination else { continue }
-                let identifier = SimulatorDeviceIdentifier(udid, deviceSetPath: path)
+                guard case .simulator(let simulator) = device, device.supports(action),
+                      let identifier = device.id.simulatorIdentifier else { continue }
                 let presentations = contexts.values.filter {
                     !$0.context.isStopped && $0.screen(for: identifier) != nil
                 }
@@ -461,8 +456,7 @@ package final class DeviceScreens {
         guard action == .restart || action == .erase else { return }
         var failures: [String] = []
         for device in devices {
-            guard case .simulator(let udid, let path) = device.id.destination else { continue }
-            let identifier = SimulatorDeviceIdentifier(udid, deviceSetPath: path)
+            guard let identifier = device.id.simulatorIdentifier else { continue }
             for screens in contexts.values where !screens.context.isStopped && screens.screen(for: identifier) != nil {
                 do { try await screens.context.finishManagedRestart(identifier) } catch is CancellationError {} catch {
                     failures.append("\(device.name): \(error.localizedDescription)")
@@ -703,7 +697,7 @@ package final class DeviceScreens {
 }
 
 private extension SimulatorDeviceIdentifier {
-    var inventoryID: DeviceInventoryID { .simulator(udid: identifier, deviceSetPath: deviceSetPath) }
+    var inventoryID: DeviceInventoryID { .simulator(self) }
 }
 
 @MainActor

@@ -44,6 +44,38 @@ extension SimulatorHostTests {
         #expect(!input.hasPressedKeys && view.keyUps.map(\.keyCode) == [0, 1])
     }
 
+    @Test func aSessionDoesNotLaunchToolsOrRecordFromARedirectedDeviceSet() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let original = directory.appendingPathComponent("First")
+        let other = directory.appendingPathComponent("Second")
+        try FileManager.default.createDirectory(at: original, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try FileManager.default.createDirectory(at: other, withIntermediateDirectories: false)
+        let simctl = directory.appendingPathComponent("simctl")
+        try """
+        #!/bin/sh
+        : > "$0.started"
+        """.write(to: simctl, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: simctl.path)
+        let session = try makeSession(TestDisplay(), simctl: simctl, deviceSetPath: original.resolvingSymlinksInPath().path)
+        defer { session.disconnect() }
+        try FileManager.default.removeItem(at: original)
+        try FileManager.default.createSymbolicLink(at: original, withDestinationURL: other)
+
+        let failure = try await #require(throws: CommandFailure.self) { try await session.tools.shutdown() }
+        guard case .notStarted(_, let reason) = failure else { Issue.record("Reported a started shutdown"); return }
+        #expect((reason as? DeviceIOError)?.identifier == "simulator-device-set")
+
+        let movie = directory.appendingPathComponent("Recording.mov")
+        let error = await #expect(throws: DeviceIOError.self) {
+            try await session.startRecording(to: .file(movie), mask: .ignored)
+        }
+        #expect(error?.identifier == "simulator-device-set")
+        #expect(!FileManager.default.fileExists(atPath: simctl.path + ".started"))
+        #expect(session.recording == nil && session.canStartRecording)
+        #expect(try !FileManager.default.contentsOfDirectory(atPath: directory.path).contains { $0.hasSuffix(".mov") })
+    }
+
     @Test func recordingWaitsForThePendingAppDisplayConnectionAndCapturesTheShownDisplay() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)

@@ -92,26 +92,34 @@ struct SimulatorHostTests {
         deinit { released() }
     }
 
-    /// A headless in-process host showing a set this test owns, which reads list a device that only they know of. The
-    /// host reads the default set and registers with this one, and it connects to no device and stops none.
-    func makeHostWithListedTestingDevice() async throws -> (host: SimulatorScreenHost, device: SimulatorDeviceIdentifier,
-                                                                    channel: SimulatorDeviceChannel, cleanUp: @MainActor () -> Void) {
+    /// The host reads the default set and observes a testing set whose single device exists only in these reads.
+    func makeHostWithListedTestingDevice(using link: URL? = nil, inProcess: Bool = true, headless: Bool = true,
+                                         initiallyVisible: Bool = true,
+                                         state: @Sendable @escaping () throws -> SimulatorDeviceState = { .booted }) async throws -> (
+        host: SimulatorScreenHost, device: SimulatorDeviceIdentifier, channel: SimulatorDeviceChannel, cleanUp: @MainActor () -> Void
+    ) {
         let runtime = try await makeRuntime()
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        HostPreferences.defaults.set(directory.path, forKey: HostPreferences.testingDeviceSetPath)
-        HostPreferences.defaults.set(true, forKey: HostPreferences.showTestingDevices)
+        if let link { try FileManager.default.createSymbolicLink(at: link, withDestinationURL: directory) }
+        HostPreferences.defaults.set((link ?? directory).path, forKey: HostPreferences.testingDeviceSetPath)
+        HostPreferences.defaults.set(initiallyVisible, forKey: HostPreferences.showTestingDevices)
         let cleanUp: @MainActor () -> Void = {
+            if let link { try? FileManager.default.removeItem(at: link) }
             HostPreferences.defaults.removeObject(forKey: HostPreferences.testingDeviceSetPath)
             HostPreferences.defaults.removeObject(forKey: HostPreferences.showTestingDevices)
             try? FileManager.default.removeItem(at: directory)
         }
         do {
             let identifier = UUID().uuidString
-            let set = runtime.io.openDeviceSet(at: directory.path, listing: [identifier])
-            let host = try SimulatorScreenHost(runtime: runtime.io, headless: true, inProcess: true)
+            let set = runtime.io.openDeviceSet(at: directory.path) { path in
+                var record = SimulatorDeviceRecord(listed: identifier, deviceSetPath: path)
+                record.state = try state().rawValue
+                return [record]
+            }
+            let host = try SimulatorScreenHost(runtime: runtime.io, headless: headless, inProcess: inProcess)
             try await host.start(attachingBootedDevices: false)
-            #expect(host.isObservingTestingSet)
+            #expect(host.isObservingTestingSet == initiallyVisible)
             return (host, SimulatorDeviceIdentifier(identifier, deviceSetPath: directory.path), set.channel, cleanUp)
         } catch {
             cleanUp()
@@ -439,6 +447,7 @@ struct SimulatorHostTests {
                                 recordingProcess: ((URL, DeviceTools.ScreenMask) -> Process)? = nil,
                                 screenPointsPerInch: Double? = nil,
                                 device identifier: String = "test-device",
+                                deviceSetPath: String? = nil,
                                 preferences: MemoryPreferences = MemoryPreferences(),
                                 touchPressure: TouchPressure? = nil,
                                 tvRemote: TVRemoteController? = nil,
@@ -466,7 +475,7 @@ struct SimulatorHostTests {
         let session = try makeSession(display, family: family, features: features, framebufferMask: framebufferMask,
                                       simctl: simctl, devicectl: devicectl, recordingProcess: recordingProcess,
                                       openLog: openLog, screenPointsPerInch: screenPointsPerInch, device: identifier,
-                                      model: model, preferences: preferences, keyboardLanguage: keyboardLanguage,
+                                      deviceSetPath: deviceSetPath, model: model, preferences: preferences, keyboardLanguage: keyboardLanguage,
                                       pasteboard: pasteboard, pasteboardSync: pasteboardSync,
                                       externalDisplayChanges: externalDisplayChanges,
                                       userInterfacePlugin: userInterfacePlugin, runtimeVersion: runtimeVersion,
@@ -598,7 +607,7 @@ struct SimulatorHostTests {
                                              supportsEnhancedMultitasking: enhancedMultitasking),
             display: display,
             tools: try DeviceTools(identifier: "test-device", xcodeURL: URL(fileURLWithPath: "/Applications/Xcode.app"),
-                                   simctl: simctl, devicectl: devicectl),
+                                   deviceSetPath: deviceSetPath, simctl: simctl, devicectl: devicectl),
             model: model, recordings: recordings, recordingProcess: recordingProcess, openLog: openLog, preferences: preferences,
             hostKeyboardLanguage: keyboardLanguage, pasteboardSync: pasteboardSync,
             externalDisplayChanges: externalDisplayChanges, externalScreenTimeout: .milliseconds(100),

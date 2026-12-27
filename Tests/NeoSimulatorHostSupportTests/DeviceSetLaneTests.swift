@@ -35,8 +35,8 @@ struct DeviceSetLaneTests {
     }
 
     private func makeRead(_ reads: Reads, channel: SimulatorDeviceChannel? = nil,
-                          limit: Duration = .seconds(30)) -> CoalescedChannelRead<Int> {
-        CoalescedChannelRead(channel: channel ?? setChannel(), operation: "read the device set", limit: limit) { reads.read() }
+                          limit: Duration = .seconds(30)) -> CoalescedRead<Int> {
+        CoalescedRead(channel: channel ?? setChannel(), operation: "read the device set", limit: limit) { reads.read() }
     }
 
     private func waitForHealth(of channel: SimulatorDeviceChannel, _ health: @Sendable (DeviceChannelHealth) -> Bool) async {
@@ -49,7 +49,7 @@ struct DeviceSetLaneTests {
         let gate = Gate()
         defer { gate.release() }
         let wasSwiftJob = Mutex<Bool?>(nil)
-        let read = CoalescedChannelRead(channel: channel, operation: "open the device set", limit: .seconds(30)) { () -> Int in
+        let read = CoalescedRead(channel: channel, operation: "open the device set", limit: .seconds(30)) { () -> Int in
             wasSwiftJob.withLock { $0 = Thread.isMainThread || withUnsafeCurrentTask { $0 != nil } }
             gate.pass()
             return 1
@@ -142,6 +142,25 @@ struct DeviceSetLaneTests {
         gate.release()
         #expect(try await waiting.value == 2)
         #expect(published == [1, 2])
+    }
+
+    @Test func stoppingTheOwnerEndsBothTheActiveReadAndItsQueuedRefresh() async throws {
+        let (started, report) = AsyncStream<Void>.makeStream()
+        let (changes, events) = AsyncStream<Int>.makeStream()
+        defer { events.finish() }
+        let read = CoalescedRead("wait for a change") {
+            report.yield()
+            var iterator = changes.makeAsyncIterator()
+            return await iterator.next()
+        }
+        let first = Task.immediate { try await read.refresh() }
+        var iterator = started.makeAsyncIterator()
+        await iterator.next()
+        let next = Task.immediate { try await read.refresh() }
+        read.cancel()
+        await #expect(throws: CancellationError.self) { try await first.value }
+        await #expect(throws: CancellationError.self) { try await next.value }
+        #expect(read.latest == nil)
     }
 
     /// A registration's retry goes out as soon as the channel reports that its call returned, and has to find the late
