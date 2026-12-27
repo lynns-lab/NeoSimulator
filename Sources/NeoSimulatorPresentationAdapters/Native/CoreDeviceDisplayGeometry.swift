@@ -797,7 +797,9 @@ package final class NativeCanvasProjection {
         let current = findScreenLayers(hosting)
         if current != layers {
             layers = current
-            // A graph that DeviceKit rebuilt draws its device at the zoom it finds, without moving there.
+            // DeviceKit rebuilds at the requested zoom. The previous layers' extent cannot
+            // measure a new zoom while the replacement layers are still hidden.
+            self.shown = nil
             changePicture { $0.arrived() }
             observations = current.flatMap { layer in
                 [layer.observe(\.transform) { @Sendable [weak self] _, _ in self?.invalidate() },
@@ -812,15 +814,15 @@ package final class NativeCanvasProjection {
             }
             if frameMargin == nil { loadFrameMargin() }
         }
-        // A rebuilding graph has no screen layers yet. Keep its last frame instead of briefly fitting the full
-        // rendering surface; the new layers will supply their geometry when they arrive.
         guard !current.isEmpty, let screen = hosting.window?.screen else { return }
+        // DeviceKit can reattach all layers hidden. Keep an existing device frame until a screen
+        // reappears, but the first layout still needs the display density and rendering surface.
+        let shown = Self.viewport(for: current, frameMargin: 0)
+        if shown == nil, presentation.viewport != nil { return }
         // Keep the complete canvas while its bezel is unknown. Frameless displays need no artwork,
         // and point conversion is independent of either measurement.
         let surface = hosting.renderingSurface?.bounds.size
         let pointScale = pointsPerInch.map { $0 / Self.hostDensity(on: screen) } ?? 1
-        // The screens alone show how far the picture has come, before the bezel's width is known as well.
-        let shown = Self.viewport(for: current, frameMargin: 0)
         // SwiftUI lays the view out for each change of the picture, and each layout reads the layers again. Only a
         // reading that differs puts off the rest, or a picture whose device changed its posture would never arrive.
         if shown != self.shown || pointScale != presentation.pointScale || surface != presentation.surfaceSize {
