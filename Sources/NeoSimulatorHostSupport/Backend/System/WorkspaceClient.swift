@@ -725,7 +725,7 @@ package final class RendererDeviceRequestWaiter {
 
     private func request(_ action: String, acknowledgement: String, deviceID: DeviceInventoryID, renderer: RendererRegistration, timeoutSeconds: Int,
                          additionalInfo: [String: String] = [:]) async throws {
-        let (identifier, deviceSetPath) = try deviceID.simulatorAddress
+        let address = try deviceID.simulatorAddress
         try Task.checkCancellation()
         let requestIdentifier = UUID().uuidString
         try await withTaskCancellationHandler {
@@ -736,8 +736,8 @@ package final class RendererDeviceRequestWaiter {
                     self.cancellationRequest = { [weak self] in
                         guard let self else { return }
                         self.cancelledOpen = true
-                        var info = ["action": "cancel-open", "udid": identifier, "requestIdentifier": requestIdentifier]
-                        if let deviceSetPath { info["deviceSetPath"] = deviceSetPath }
+                        var info = ["action": "cancel-open", "udid": address.identifier, "requestIdentifier": requestIdentifier]
+                        if let path = address.deviceSetPath { info["deviceSetPath"] = path }
                         self.send(info, renderer.sessionIdentifier)
                     }
                 }
@@ -776,9 +776,9 @@ package final class RendererDeviceRequestWaiter {
                             : HostOperationError.temporary("renderer-device-exit", "The simulator display exited before finishing the device request.")))
                     }
                 }
-                var info = ["action": action, "udid": identifier, "requestIdentifier": requestIdentifier]
+                var info = ["action": action, "udid": address.identifier, "requestIdentifier": requestIdentifier]
                 info.merge(additionalInfo) { _, additional in additional }
-                if let deviceSetPath { info["deviceSetPath"] = deviceSetPath }
+                if let path = address.deviceSetPath { info["deviceSetPath"] = path }
                 send(info, renderer.sessionIdentifier)
             }
         } onCancel: {

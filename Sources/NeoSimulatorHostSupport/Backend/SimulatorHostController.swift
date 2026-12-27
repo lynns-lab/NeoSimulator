@@ -551,7 +551,6 @@ package actor SimulatorHostController {
             let (xcode, device) = try await self.resolveDevice(
                 deviceID: deviceID, preferredURL: xcodeURL, catalogs: catalogs)
             if self.preferredHost == .deviceHub {
-                let (identifier, _) = try deviceID.simulatorAddress
                 return {
                     try await Self.openDeviceHub(
                         boot: {
@@ -559,7 +558,7 @@ package actor SimulatorHostController {
                                 let output = try await SystemCommandRunner().runCancellable(
                                     .simctl(
                                         xcodeURL: xcode.applicationURL,
-                                        arguments: ["boot", identifier], deviceSet: device.address.location,
+                                        arguments: ["boot", device.address.identifier], deviceSet: device.address.location,
                                         policy: .cancellable))
                                 guard output.terminationStatus == 0 else {
                                     throw HostOperationError.io("simctl", output.stderrText)
@@ -720,12 +719,10 @@ package actor SimulatorHostController {
         ) { connection in
             let cached = catalogs.first { WorkspaceClient.sameApplication($0.xcode.applicationURL, connection.xcodeURL) }
             let xcode = if let cached { cached.xcode } else { try await self.resolveXcode(connection.xcodeURL) }
-            let devices = try await Self.connectionCatalog(for: connection.deviceID, cachedDevices: cached?.devices) {
-                try await self.deviceCatalog(xcode: xcode)
+            let booted = try await Self.isBooted(connection.deviceID, cachedDevices: cached?.devices) { address in
+                try await self.listedDevice(at: address, xcodeURL: xcode.applicationURL)
             }
-            guard devices.contains(where: { $0.inventoryID == connection.deviceID && $0.state == .booted }) else {
-                return
-            }
+            guard booted else { return }
             // The screen may have closed or moved while this waited for the device's earlier opens.
             guard
                 let owner = try await self.registeredRenderers().first(where: {
@@ -835,13 +832,14 @@ package actor SimulatorHostController {
         return try await availableXcodes()[0]
     }
 
-    package nonisolated(nonsending) static func connectionCatalog(for deviceID: DeviceInventoryID, cachedDevices: [SimulatorHostDevice]?,
-                                  readCatalog: () async throws -> [SimulatorHostDevice]) async throws -> [SimulatorHostDevice] {
-        if let cachedDevices, cachedDevices.contains(where: { $0.inventoryID == deviceID && $0.state == .booted }) {
-            return cachedDevices
-        }
+    package nonisolated(nonsending) static func isBooted(
+        _ deviceID: DeviceInventoryID, cachedDevices: [SimulatorHostDevice]?,
+        readDevice: (DeviceAddress) async throws -> SimulatorHostDevice?
+    ) async throws -> Bool {
+        if cachedDevices?.contains(where: { $0.inventoryID == deviceID && $0.state == .booted }) == true { return true }
         // The process may have started after this Xcode's snapshot.
-        return try await readCatalog()
+        guard let device = try await readDevice(deviceID.simulatorAddress) else { return false }
+        return device.inventoryID == deviceID && device.state == .booted
     }
 
     private func availableCatalogs() async throws -> [(xcode: XcodeInstallation, devices: [SimulatorHostDevice])] {
@@ -893,20 +891,21 @@ package actor SimulatorHostController {
         let candidates: [XcodeInstallation]
         if let owner { candidates = [try await resolveXcode(owner.xcodeURL)] }
         else { candidates = try await availableXcodes() }
-        let selected = try await Self.managementDevice(for: original, xcodeURLs: candidates.map(\.applicationURL),
-            readCatalog: { try await self.readManagementCatalog(xcodeURL: $0, deviceSet: $1) })
+        let selected = try await Self.managementDevice(for: original, xcodeURLs: candidates.map(\.applicationURL)) { xcode, address in
+            try await self.readDevice(at: address, xcodeURL: xcode, includeUnavailable: true)
+        }
         return DeviceManagementContext(device: selected.device, xcodeURL: selected.xcodeURL, renderer: requiresRenderer ? owner : nil)
     }
 
-    package static func managementDevice(for original: SimulatorHostDevice, xcodeURLs: [URL],
-                                 readCatalog: @Sendable (URL, DeviceSetLocation) async throws -> [SimulatorHostDevice]) async throws
-        -> (device: SimulatorHostDevice, xcodeURL: URL) {
+    package static func managementDevice(
+        for original: SimulatorHostDevice, xcodeURLs: [URL],
+        readDevice: @Sendable (URL, DeviceAddress) async throws -> SimulatorHostDevice?
+    ) async throws -> (device: SimulatorHostDevice, xcodeURL: URL) {
         var unavailable: (device: SimulatorHostDevice, xcodeURL: URL)?
         var firstFailure: (any Error)?
         for xcodeURL in xcodeURLs {
             do {
-                let current = try await readCatalog(xcodeURL, original.address.location)
-                guard let device = current.first(where: { $0.inventoryID == original.inventoryID }) else { continue }
+                guard let device = try await readDevice(xcodeURL, original.address), device.address == original.address else { continue }
                 if device.isAvailable { return (device, xcodeURL) }
                 if unavailable == nil { unavailable = (device, xcodeURL) }
             } catch is CancellationError { throw CancellationError() }
@@ -918,10 +917,16 @@ package actor SimulatorHostController {
     }
 
     @concurrent
-    private func readManagementCatalog(xcodeURL: URL, deviceSet: DeviceSetLocation) async throws -> [SimulatorHostDevice] {
+    private func readDevice(at address: DeviceAddress, xcodeURL: URL, includeUnavailable: Bool) async throws -> SimulatorHostDevice? {
         try await reads.read {
-            try await SimulatorDeviceCatalog.read(xcodeURL: xcodeURL, deviceSet: deviceSet, includeUnavailable: true)
+            try await SimulatorDeviceCatalog.device(at: address, xcodeURL: xcodeURL, includeUnavailable: includeUnavailable)
         }
+    }
+
+    /// Screen requests only see the default set and the testing set currently shown in the manager.
+    private func listedDevice(at address: DeviceAddress, xcodeURL: URL) async throws -> SimulatorHostDevice? {
+        if address.deviceSetPath != nil, try await SimulatorDeviceSets.existingTestingSet() != address.location { return nil }
+        return try await readDevice(at: address, xcodeURL: xcodeURL, includeUnavailable: false)
     }
 
     private func resolveDevice(deviceID: DeviceInventoryID, preferredURL: URL?,
@@ -931,34 +936,41 @@ package actor SimulatorHostController {
         if let preferredURL { candidates = [try await resolveXcode(preferredURL)] }
         else {
             let source = connectionTracker.xcodeURL(forDevice: deviceID)
-            candidates = try await deviceXcodeCandidates(source: source)
+            candidates = try await preferredXcodes(source: source)
         }
         var seen = Set<URL>()
         var firstFailure: (any Error)?
         var readAnyCatalog = false
-        for candidate in candidates where seen.insert(candidate.applicationURL).inserted {
-            do {
-                let devices: [SimulatorHostDevice]
-                if let known = catalogs.first(where: { WorkspaceClient.sameApplication($0.xcode.applicationURL, candidate.applicationURL) }) {
-                    devices = known.devices
-                } else {
-                    devices = try await deviceCatalog(xcode: candidate)
-                }
-                readAnyCatalog = true
-                if let device = devices.first(where: { $0.inventoryID == deviceID }) { return (candidate, device) }
-            } catch is CancellationError { throw CancellationError() }
-            catch { if firstFailure == nil { firstFailure = error } }
+        let address = try deviceID.simulatorAddress
+
+        nonisolated(nonsending) func match(in installations: [XcodeInstallation]) async throws -> (XcodeInstallation, SimulatorHostDevice)? {
+            for candidate in installations where seen.insert(candidate.applicationURL).inserted {
+                do {
+                    let device: SimulatorHostDevice?
+                    if let known = catalogs.first(where: { WorkspaceClient.sameApplication($0.xcode.applicationURL, candidate.applicationURL) }) {
+                        device = known.devices.first { $0.address == address }
+                    } else {
+                        device = try await listedDevice(at: address, xcodeURL: candidate.applicationURL)
+                    }
+                    readAnyCatalog = true
+                    if let device { return (candidate, device) }
+                } catch is CancellationError { throw CancellationError() }
+                catch { if firstFailure == nil { firstFailure = error } }
+            }
+            return nil
         }
+
+        if let match = try await match(in: candidates) { return match }
+        if preferredURL == nil, let match = try await match(in: availableXcodes()) { return match }
         if !readAnyCatalog, let firstFailure { throw firstFailure }
         throw HostOperationError.unavailable("simulator-device", "The selected simulator is no longer available.")
     }
 
     @concurrent
-    private func deviceXcodeCandidates(source: URL?) async throws -> [XcodeInstallation] {
+    private func preferredXcodes(source: URL?) async throws -> [XcodeInstallation] {
         var candidates: [XcodeInstallation] = []
         if let source, let installation = try? XcodeInstallationInspector().xcode(at: source) { candidates.append(installation) }
         if let selected = try await XcodeInstallationInspector(reads: reads).selectedXcodeIfUsable() { candidates.append(selected) }
-        candidates.append(contentsOf: try await availableXcodes())
         return candidates
     }
 

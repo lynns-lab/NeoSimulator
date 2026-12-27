@@ -89,12 +89,12 @@ public struct DeviceInventoryID: Hashable, Sendable, Codable {
         }
     }
 
-    package var simulatorAddress: (identifier: String, deviceSetPath: String?) {
+    package var simulatorAddress: DeviceAddress {
         get throws {
             guard case .simulator(let identifier, let path) = destination else {
                 throw DeviceDomainError.configuration("simulator-device", "Choose a simulator for this operation.")
             }
-            return (identifier, path)
+            return DeviceAddress(identifier: identifier, in: .init(resolvedPath: path))
         }
     }
 }

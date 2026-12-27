@@ -67,10 +67,11 @@ struct XcodeConnectionTrackerTests {
 
         _ = try await tracker.synchronize(observations: [connection],
             runningDeviceIdentifiers: Set((earlySourceCatalog + laterOtherCatalog).filter { $0.state == .booted }.map(\.inventoryID))) { connection in
-            let current = try await SimulatorHostController.connectionCatalog(
-                for: connection.deviceID, cachedDevices: earlySourceCatalog, readCatalog: { [device(.booted)] })
-            guard current.contains(where: { $0.inventoryID == connection.deviceID && $0.state == .booted }) else { return }
-            owner = connection.xcodeURL
+            let booted = try await SimulatorHostController.isBooted(connection.deviceID, cachedDevices: earlySourceCatalog) { address in
+                #expect(address == earlySourceCatalog[0].address)
+                return device(.booted)
+            }
+            if booted { owner = connection.xcodeURL }
         }
 
         #expect(owner == source)

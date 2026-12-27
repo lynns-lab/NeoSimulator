@@ -229,11 +229,11 @@ package enum LiveDeviceInventory {
         var failures: [any Error] = []
         for installation in installations {
             do {
-                let devices = try await reads.read {
-                    try await SimulatorDeviceCatalog.read(xcodeURL: installation.applicationURL,
-                        deviceSet: simulator.address.location, includeUnavailable: true)
+                let device = try await reads.read {
+                    try await SimulatorDeviceCatalog.device(at: simulator.address, xcodeURL: installation.applicationURL,
+                                                            includeUnavailable: true)
                 }
-                if devices.contains(where: { $0.inventoryID == simulator.inventoryID && $0.isAvailable }) { return installation.applicationURL }
+                if device?.isAvailable == true { return installation.applicationURL }
             } catch is CancellationError { throw CancellationError() }
             catch { failures.append(error) }
         }
@@ -496,14 +496,23 @@ package enum SimulatorDeviceCatalog {
         }
     }
 
+    package static func device(at address: DeviceAddress, xcodeURL: URL, includeUnavailable: Bool = false) async throws -> SimulatorHostDevice? {
+        try await records(xcodeURL: xcodeURL, deviceSet: address.location, matching: address.identifier,
+                          includeUnavailable: includeUnavailable).first { $0.address == address }
+    }
+
     /// Returns records for lookup. Lists are ordered once after merging installations and device sets.
+    package static func read(xcodeURL: URL, deviceSet: DeviceSetLocation = .init()) async throws -> [SimulatorHostDevice] {
+        try await records(xcodeURL: xcodeURL, deviceSet: deviceSet, matching: nil, includeUnavailable: false)
+    }
+
     @concurrent
-    package static func read(xcodeURL: URL, deviceSet: DeviceSetLocation = .init(), includeUnavailable: Bool = false,
-                             catalogXcodeURL: URL? = nil) async throws -> [SimulatorHostDevice] {
+    private static func records(xcodeURL: URL, deviceSet: DeviceSetLocation, matching identifier: String?,
+                                includeUnavailable: Bool) async throws -> [SimulatorHostDevice] {
         let set = try await SimulatorDeviceSet.load(xcodeURL: xcodeURL, location: deviceSet)
-        let snapshot = try await set.inventory()
+        let snapshot = try await set.inventory(for: identifier)
         return try await performBlockingIO {
-            devices(in: snapshot, deviceSet: set.address.location, includeUnavailable: includeUnavailable, catalogXcodeURL: catalogXcodeURL)
+            devices(in: snapshot, deviceSet: set.address.location, includeUnavailable: includeUnavailable)
         }
     }
 
