@@ -840,17 +840,23 @@ package actor SimulatorHostController {
         if let cachedDevices, cachedDevices.contains(where: { $0.inventoryID == deviceID && $0.state == .booted }) {
             return cachedDevices
         }
-        // Xcodes are polled sequentially, so another catalog may observe a boot that this snapshot predates.
+        // The process may have started after this Xcode's snapshot.
         return try await readCatalog()
     }
 
     private func availableCatalogs() async throws -> [(xcode: XcodeInstallation, devices: [SimulatorHostDevice])] {
         var catalogs: [(xcode: XcodeInstallation, devices: [SimulatorHostDevice])] = []
         var firstFailure: (any Error)?
-        for xcode in try await availableXcodes() {
-            do { catalogs.append((xcode, try await deviceCatalog(xcode: xcode))) }
-            catch is CancellationError { throw CancellationError() }
-            catch { if firstFailure == nil { firstFailure = error } }
+        let installations = try await availableXcodes()
+        let testingSet = try await SimulatorDeviceSets.existingTestingSet()
+        let results = try await SimulatorDeviceCatalog.readAll(installations) { xcode in
+            try await self.readDeviceCatalog(xcode: xcode, testingSet: testingSet)
+        }
+        for (xcode, result) in results {
+            switch result {
+            case .success(let catalog): catalogs.append((xcode, devices(in: catalog)))
+            case .failure(let error): if firstFailure == nil { firstFailure = error }
+            }
         }
         if catalogs.isEmpty, let firstFailure { throw firstFailure }
         return catalogs
@@ -1110,7 +1116,11 @@ package actor SimulatorHostController {
     }
 
     private func deviceCatalog(xcode: XcodeInstallation) async throws -> [SimulatorHostDevice] {
-        let result = try await readDeviceCatalog(xcode: xcode)
+        let result = try await readDeviceCatalog(xcode: xcode, testingSet: SimulatorDeviceSets.existingTestingSet())
+        return devices(in: result)
+    }
+
+    private func devices(in result: CatalogResult) -> [SimulatorHostDevice] {
         if let detail = result.testingDiagnostic, lastTestingCatalogDiagnostic != detail {
             catalogLogger.error("Parallel testing devices are unavailable; normal devices remain available. \(detail, privacy: .public)")
         }
@@ -1119,14 +1129,15 @@ package actor SimulatorHostController {
     }
 
     @concurrent
-    private func readDeviceCatalog(xcode: XcodeInstallation) async throws -> CatalogResult {
-        let devices = try await readSimulatorCatalog(xcode: xcode)
-        guard let path = SimulatorDeviceSets.testingPath(), FileManager.default.fileExists(atPath: path) else {
-            return CatalogResult(devices: devices)
+    private func readDeviceCatalog(xcode: XcodeInstallation, testingSet: DeviceSetLocation?) async throws -> CatalogResult {
+        guard let testingSet, let path = testingSet.path else {
+            return try await CatalogResult(devices: readSimulatorCatalog(xcode: xcode))
         }
         var diagnostic: String?
-        let combined = try await SimulatorDeviceCatalog.appendingTestingDevices(to: devices, readTesting: {
-            try await self.readSimulatorCatalog(xcode: xcode, deviceSet: .init(resolvedPath: path))
+        let combined = try await SimulatorDeviceCatalog.combinedDevices(readDefault: {
+            try await self.readSimulatorCatalog(xcode: xcode)
+        }, readTesting: {
+            try await self.readSimulatorCatalog(xcode: xcode, deviceSet: testingSet)
         }, onFailure: { error in
             diagnostic = "\(path): \(error.localizedDescription)"
         })

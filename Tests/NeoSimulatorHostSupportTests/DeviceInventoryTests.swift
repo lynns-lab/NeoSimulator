@@ -241,21 +241,27 @@ struct DeviceInventoryTests {
             .allSatisfy { $0.activePairedDeviceID == nil })
     }
 
-    @Test(.timeLimit(.minutes(1)))
-    func aHeldChildStoppedByItsReadsCancelsItsSource() async throws {
+    @Test(.timeLimit(.minutes(1)), arguments: [false, true])
+    func cancellingInventoryStopsItsHeldRead(cancellingSibling: Bool) async throws {
         let directory = try TemporaryTestDirectory()
         let held = try HeldChildren(in: directory.url)
         defer { held.release() }
         let reads = CommandReads()
         let command = try held.command(then: "", policy: .cancellable)
+        let sibling = AsyncStream<Void>.makeStream()
         let reading = Task {
-            return try await SimulatorInventoryReader(installations: [URL(fileURLWithPath: "/Applications/Xcode.app")]) { _, _ in
+            try await SimulatorInventoryReader(installations: [URL(fileURLWithPath: "/Applications/Xcode.app")],
+                testingDeviceSet: cancellingSibling ? .init("/testing") : nil) { _, location in
+                if location.path != nil {
+                    for await _ in sibling.stream { break }
+                    throw CancellationError()
+                }
                 _ = try await reads.run(command)
                 return Self.catalog()
             }.read()
         }
         let identifier = try #require(try await held.waitUntilStarted(1).first)
-        reads.stop()
+        if cancellingSibling { sibling.continuation.finish() } else { reads.stop() }
         await #expect(throws: CancellationError.self) { try await reading.value }
         #expect(kill(identifier, 0) == -1 && errno == ESRCH)
     }
@@ -301,10 +307,17 @@ struct DeviceInventoryTests {
         #expect(installations.map(\.applicationURL) == [fixture.targetXcodeURL])
     }
 
-    @Test func testingCatalogFailurePreservesNormalDevicesAndReportsItsExactSource() async throws {
+    @Test(.timeLimit(.minutes(1))) func testingCatalogFailurePreservesNormalDevicesAndReportsItsExactSource() async throws {
         let newer = URL(fileURLWithPath: "/Applications/Xcode-New.app")
         let older = URL(fileURLWithPath: "/Applications/Xcode-Old.app")
+        let others = AsyncStream<Void>.makeStream()
+        defer { others.continuation.finish() }
         let snapshot = try await SimulatorInventoryReader(installations: [newer, older], testingDeviceSet: .init("/testing")) { xcode, location in
+            // The preferred catalog cannot answer until both the other Xcode and the testing set have been read.
+            if xcode == newer, location.path == nil {
+                for await _ in others.stream.prefix(3) {}
+                try Task.checkCancellation()
+            } else { others.continuation.yield(()) }
             if xcode == newer, location.path != nil { throw DeviceIOError.io("testing-inventory", "fixture testing set unavailable") }
             return Self.catalog(watchAvailable: xcode == older && location.path == nil)
         }.read()
@@ -322,6 +335,10 @@ struct DeviceInventoryTests {
             return device.catalogXcodeURL
         }
         // The kept entry records the Xcode whose catalog first listed it as available.
+        let normal = try #require(snapshot.devices.first { $0.id == .simulator(udid: "ready", deviceSetPath: nil) })
+        #expect(snapshot.sources(of: normal) == [
+            .simulators(xcodeURL: newer, deviceSetPath: nil), .simulators(xcodeURL: older, deviceSetPath: nil)
+        ])
         #expect(catalogXcodeURL("ready", nil) == newer)
         #expect(catalogXcodeURL("unavailable", nil) == older)
         #expect(catalogXcodeURL("ready", "/testing") == older)
