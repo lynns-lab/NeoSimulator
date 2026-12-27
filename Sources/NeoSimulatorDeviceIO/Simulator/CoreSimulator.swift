@@ -1272,8 +1272,7 @@ package final class SimulatorDeviceSet {
     private let interface: CoreSimulatorInterface
     private let native: NativeDeviceSet
     private let reads: CoalescedRead<[SimulatorDeviceRecord]>
-    /// By uppercased UDID. An entry outlives a failed or abandoned opening, so that a call still running on the device's
-    /// worker leaves what it opens for the next request.
+    /// By uppercased UDID. A returning consumer can still join an open running on the device's worker.
     private var clients: [String: DeviceClient] = [:]
 
     private struct DeviceClient {
@@ -1361,10 +1360,18 @@ package final class SimulatorDeviceSet {
     private func releaseTemporaryClient(_ key: String, native: NativeDeviceClient) {
         guard var cached = clients[key], cached.native === native else { return }
         cached.temporaryUsers -= 1
-        if cached.temporaryUsers == 0, !cached.persistent {
+        updateClient(cached, for: key)
+    }
+
+    private func updateClient(_ cached: DeviceClient, for key: String) {
+        // Only an open already on the worker can outlive the last lease. A queued request can still be skipped,
+        // and a timed-out read has no result left to share even if its native call is still running.
+        if cached.persistent || cached.temporaryUsers > 0 || (cached.opening != nil && cached.native.isOpening) {
+            clients[key] = cached
+        } else {
             clients[key] = nil
-            if cached.device == nil { native.release() }
-        } else { clients[key] = cached }
+            if cached.device == nil { cached.native.release() }
+        }
     }
 
     private func client(withIdentifier identifier: String, persistent: Bool) async throws -> SimulatorDevice? {
@@ -1392,7 +1399,12 @@ package final class SimulatorDeviceSet {
     private func open(_ client: NativeDeviceClient, _ key: String) -> SharedTask<SimulatorDevice?> {
         let operation = "open the device's connection to CoreSimulator"
         return SharedTask(operation) { [self] in
-            defer { if clients[key]?.native === client { clients[key]?.opening = nil } }
+            defer {
+                if var cached = clients[key], cached.native === client {
+                    cached.opening = nil
+                    updateClient(cached, for: key)
+                }
+            }
             let opened = try await client.channel.read(operation, limit: DeviceOperationLimit.deviceSet) { try client.open() }
             guard clients[key]?.native === client else {
                 throw DeviceIOError.unavailable("simulator-runtime", "The device's connection to CoreSimulator ended while it opened.")
@@ -1700,7 +1712,8 @@ private final class NativeDeviceClient: @unchecked Sendable {
     private let events: DispatchQueue
     private let connection = Mutex(Connection())
     private var opened: (context: AnyObject, set: AnyObject, device: AnyObject)?
-    /// Set on the worker, and read from the bridge worker too.
+    private let opening = Atomic(false)
+    var isOpening: Bool { opening.load(ordering: .acquiring) }
     private let isReleased = Atomic(false)
 
     init(identifier: String, address: DeviceSetAddress, channel: SimulatorDeviceChannel, bridge: SimulatorDeviceChannel,
@@ -1719,6 +1732,8 @@ private final class NativeDeviceClient: @unchecked Sendable {
     /// left open, if the set does not hold the device.
     func open() throws -> OpenedDevice? {
         if let opened { return try read(opened.device, context: opened.context) }
+        opening.store(true, ordering: .releasing)
+        defer { opening.store(false, ordering: .releasing) }
         // A request that was waiting when this client ended belongs to no one who could release what it opened.
         guard !isReleased.load(ordering: .acquiring) else { throw DeviceIOError.unavailable("simulator-runtime", "The device's connection to CoreSimulator ended while it opened.") }
         guard let uuid = NSUUID(uuidString: identifier) else { return nil }

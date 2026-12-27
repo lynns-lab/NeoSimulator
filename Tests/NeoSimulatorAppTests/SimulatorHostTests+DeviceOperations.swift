@@ -302,6 +302,19 @@ extension SimulatorHostTests {
         let set = runtime.io.openDeviceSet(at: path)
         guard let listed = try await set.refresh().first else { return }
 
+        let address = DeviceAddress(identifier: listed.identifier, in: set.address.location)
+        let worker = HeldDeviceWorker(channel: DeviceIOHub.shared.channel(for: .device(address)))
+        worker.hold()
+        defer { worker.release() }
+        let preceding = Task { try await worker.read("hold the device") }
+        try await waitForStates(of: worker.channel, [.running])
+        let abandoned = Task { try await set.leaseClient(withIdentifier: listed.identifier) }
+        try await waitForStates(of: worker.channel, [.running, .waiting])
+        abandoned.cancel()
+        await #expect(throws: CancellationError.self) { try await abandoned.value }
+        worker.release()
+        try await preceding.value
+
         var lease = try await set.leaseClient(withIdentifier: listed.identifier)
         weak var context: NSObject?
         weak var monitor: NSObject?
@@ -311,7 +324,10 @@ extension SimulatorHostTests {
             monitor = try #require(native.value(forKey: "profileMonitor") as? NSObject)
         }
 
+        var second = try await set.leaseClient(withIdentifier: listed.identifier.lowercased())
         lease = nil
+        #expect(context != nil && second?.device.serviceContext === context)
+        second = nil
         try await wait(timeout: .seconds(5)) { context == nil && monitor == nil }
     }
 
