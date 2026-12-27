@@ -24,7 +24,6 @@ package struct RendererOwnerIdentity: Equatable, Sendable {
         guard let application = NSRunningApplication(processIdentifier: processIdentifier),
               !application.isTerminated, application.launchDate == launchDate,
               let url = application.bundleURL else { return false }
-        return url.standardizedFileURL.resolvingSymlinksInPath()
-            == applicationURL.standardizedFileURL.resolvingSymlinksInPath()
+        return WorkspaceClient.sameApplication(url, applicationURL)
     }
 }
