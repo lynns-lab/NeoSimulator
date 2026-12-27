@@ -12,13 +12,13 @@ struct DeviceInventoryTests {
         func record(_ id: String, family: String, available: Bool) -> SimulatorInventorySnapshot.Device {
             .init(identifier: id, name: id, runtimeIdentifier: "runtime", runtimeName: "OS",
                   productFamily: family, state: 1, modelIdentifier: "model", deviceTypeIdentifier: "type",
-                  isAvailable: available, lastUsedAt: Date(timeIntervalSinceReferenceDate: 10), dataPath: nil)
+                  isAvailable: available, lastUsedAt: Date(timeIntervalSinceReferenceDate: 10), lastBootDate: nil, dataPath: nil)
         }
         let snapshot = SimulatorInventorySnapshot(devices: [
             record("phone", family: "iPhone", available: true),
             record("watch", family: "Apple Watch", available: false),
             record("unsupported", family: "Other", available: true),
-        ], pairs: [.init(identifier: "pair", watch: "watch", phone: "phone", isActive: true)])
+        ], pairs: [.init(identifier: "pair", watch: "watch", phone: "phone", isActive: true)], bootDateFailures: [])
         let xcode = URL(fileURLWithPath: "/Applications/Xcode.app")
         let available = SimulatorDeviceCatalog.devices(in: snapshot, deviceSet: .init("/testing"), catalogXcodeURL: xcode)
         #expect(available.map(\.identifier) == ["phone"])
@@ -249,9 +249,9 @@ struct DeviceInventoryTests {
         let reads = CommandReads()
         let command = try held.command(then: "", policy: .cancellable)
         let reading = Task {
-            return try await SimulatorInventoryReader(installations: [URL(fileURLWithPath: "/Applications/Xcode.app")]) { xcode, location in
+            return try await SimulatorInventoryReader(installations: [URL(fileURLWithPath: "/Applications/Xcode.app")]) { _, _ in
                 _ = try await reads.run(command)
-                return SimulatorDeviceCatalog.devices(in: Self.catalog(), deviceSet: location, includeUnavailable: true, catalogXcodeURL: xcode)
+                return Self.catalog()
             }.read()
         }
         let identifier = try #require(try await held.waitUntilStarted(1).first)
@@ -306,8 +306,7 @@ struct DeviceInventoryTests {
         let older = URL(fileURLWithPath: "/Applications/Xcode-Old.app")
         let snapshot = try await SimulatorInventoryReader(installations: [newer, older], testingDeviceSet: .init("/testing")) { xcode, location in
             if xcode == newer, location.path != nil { throw DeviceIOError.io("testing-inventory", "fixture testing set unavailable") }
-            let catalog = Self.catalog(watchAvailable: xcode == older && location.path == nil)
-            return SimulatorDeviceCatalog.devices(in: catalog, deviceSet: location, includeUnavailable: true, catalogXcodeURL: xcode)
+            return Self.catalog(watchAvailable: xcode == older && location.path == nil)
         }.read()
         #expect(snapshot.devices.count == 6)
         #expect(Set(snapshot.devices.map(\.id)).count == 6)
@@ -333,13 +332,9 @@ struct DeviceInventoryTests {
     func simulatorBootIdentitySurvivesInventoryJoinsAndReadFailures(fails: Bool) async throws {
         let xcode = URL(fileURLWithPath: "/Applications/Xcode.app")
         let boot = Date(timeIntervalSinceReferenceDate: 400)
-        let snapshot = try await SimulatorInventoryReader(installations: [xcode],
-            readBootDates: { _, _ in
-                if fails { throw DeviceIOError.io("boot-identity", "unavailable") }
-                return ["ready": boot, "unavailable": boot]
-            }, readCatalog: { xcode, location in
-                SimulatorDeviceCatalog.devices(in: Self.catalog(), deviceSet: location, includeUnavailable: true, catalogXcodeURL: xcode)
-            }).read()
+        let snapshot = try await SimulatorInventoryReader(installations: [xcode]) { _, _ in
+            Self.catalog(boot: fails ? nil : boot, bootDateFailures: fails ? [DeviceIOError.io("boot-identity", "unavailable")] : [])
+        }.read()
         let joined = try await snapshot.addingCoreDevices(
             LiveDeviceInventory.readCoreDeviceInventory { [] })
         let device = try #require(joined.devices.first { $0.id == .simulator(udid: "ready", deviceSetPath: nil) })
@@ -350,7 +345,7 @@ struct DeviceInventoryTests {
             #expect(stopped.lastBootDate == nil)
         }
         #expect(joined.devices.count == 3)
-        #expect(joined.issues.count == (fails ? 1 : 0))
+        #expect(joined.issues.map(\.source) == (fails ? [.simulatorBootDates(xcodeURL: xcode, deviceSetPath: nil)] : []))
         #expect(!joined.retains([.simulators(xcodeURL: xcode, deviceSetPath: nil)]))
     }
 
@@ -359,18 +354,12 @@ struct DeviceInventoryTests {
         let (first, second, link) = try Self.deviceSets(in: directory)
         let boot = Date(timeIntervalSinceReferenceDate: 400)
         let xcode = URL(fileURLWithPath: "/Xcode.app")
-        let snapshot = try await SimulatorInventoryReader(installations: [xcode], testingDeviceSet: .init(link.path),
-            readBootDates: { _, location in
-                guard location.path != nil else { return [:] }
-                return ["ready": location == DeviceSetLocation(first.path) ? boot : boot.addingTimeInterval(10)]
-            }, readCatalog: { _, location in
-                let catalog = SimulatorDeviceCatalog.devices(in: Self.catalog(), deviceSet: location)
-                if location.path != nil {
-                    try FileManager.default.removeItem(at: link)
-                    try FileManager.default.createSymbolicLink(at: link, withDestinationURL: second)
-                }
-                return catalog
-            }).read()
+        let snapshot = try await SimulatorInventoryReader(installations: [xcode], testingDeviceSet: .init(link.path)) { _, location in
+            guard location.path != nil else { return Self.catalog() }
+            try FileManager.default.removeItem(at: link)
+            try FileManager.default.createSymbolicLink(at: link, withDestinationURL: second)
+            return Self.catalog(boot: location == DeviceSetLocation(first.path) ? boot : boot.addingTimeInterval(10))
+        }.read()
         let id = DeviceInventoryID.simulator(udid: "ready", deviceSetPath: first.path)
         let item = try #require(snapshot.devices.first { $0.id == id })
         guard case .simulator(let device) = item else { Issue.record("Expected a simulator"); return }
@@ -381,16 +370,21 @@ struct DeviceInventoryTests {
         let first = URL(fileURLWithPath: "/Applications/First.app")
         let second = URL(fileURLWithPath: "/Applications/Second.app")
         let boot = Date(timeIntervalSinceReferenceDate: 400)
-        let snapshot = try await SimulatorInventoryReader(installations: [first, second],
-            readBootDates: { xcode, _ in
-                if xcode == first { throw DeviceIOError.io("boot-identity", "unavailable") }
-                return ["ready": boot]
-            }, readCatalog: { xcode, location in
-                SimulatorDeviceCatalog.devices(in: Self.catalog(), deviceSet: location, includeUnavailable: true, catalogXcodeURL: xcode)
-            }).read()
+        let otherBoot = boot.addingTimeInterval(20)
+        let snapshot = try await SimulatorInventoryReader(installations: [first, second]) { xcode, _ in
+            if xcode == first {
+                return Self.catalog(watchAvailable: true, watchBoot: otherBoot,
+                    bootDateFailures: [DeviceIOError.io("boot-identity", "unavailable")])
+            }
+            return Self.catalog(boot: boot)
+        }.read()
         let item = try #require(snapshot.devices.first { $0.id == .simulator(udid: "ready", deviceSetPath: nil) })
         guard case .simulator(let device) = item else { Issue.record("Expected a simulator"); return }
         #expect(device.catalogXcodeURL == first && device.lastBootDate == boot)
+        let other = try #require(snapshot.devices.first { $0.id == .simulator(udid: "unavailable", deviceSetPath: nil) })
+        guard case .simulator(let watch) = other else { Issue.record("Expected a watch"); return }
+        #expect(watch.lastBootDate == otherBoot)
+        #expect(snapshot.issues.map(\.source) == [.simulatorBootDates(xcodeURL: first, deviceSetPath: nil)])
     }
 
     private static func simulator(_ identifier: String, path: String? = nil) -> SimulatorHostDevice {
@@ -436,19 +430,20 @@ struct DeviceInventoryTests {
     }
 
     private static func catalog(
-        watchAvailable: Bool = false, dataPath: String? = nil,
+        watchAvailable: Bool = false, dataPath: String? = nil, boot: Date? = nil, watchBoot: Date? = nil,
+        bootDateFailures: [any Error] = [],
         pairs: [SimulatorInventorySnapshot.Pair] = [.init(identifier: "pair-id", watch: "unavailable", phone: "ready", isActive: false)]
     ) -> SimulatorInventorySnapshot {
         SimulatorInventorySnapshot(devices: [
             .init(identifier: "ready", name: "Ready", runtimeIdentifier: "runtime", runtimeName: "iOS 27.0",
                   productFamily: "iPhone", state: 3, modelIdentifier: "iPhone99,2", deviceTypeIdentifier: "phone-type",
-                  isAvailable: true, lastUsedAt: nil, dataPath: dataPath),
+                  isAvailable: true, lastUsedAt: nil, lastBootDate: boot, dataPath: dataPath),
             .init(identifier: "unavailable", name: "Unavailable", runtimeIdentifier: "watch", runtimeName: "watchOS 27.0",
-                  productFamily: "Apple Watch", state: 1, modelIdentifier: nil, deviceTypeIdentifier: "watch-type",
-                  isAvailable: watchAvailable, lastUsedAt: nil, dataPath: nil),
+                  productFamily: "Apple Watch", state: watchBoot == nil ? 1 : 3, modelIdentifier: nil, deviceTypeIdentifier: "watch-type",
+                  isAvailable: watchAvailable, lastUsedAt: nil, lastBootDate: watchBoot, dataPath: nil),
             .init(identifier: "orphan", name: "Orphan", runtimeIdentifier: "removed-runtime", runtimeName: "removed-runtime",
                   productFamily: "", state: 1, modelIdentifier: nil, deviceTypeIdentifier: "removed-type",
-                  isAvailable: false, lastUsedAt: Date(timeIntervalSince1970: 0.25), dataPath: nil),
-        ], pairs: pairs)
+                  isAvailable: false, lastUsedAt: Date(timeIntervalSince1970: 0.25), lastBootDate: nil, dataPath: nil),
+        ], pairs: pairs, bootDateFailures: bootDateFailures)
     }
 }

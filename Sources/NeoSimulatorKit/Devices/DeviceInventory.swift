@@ -249,19 +249,10 @@ package enum LiveDeviceInventory {
         let testingPath = SimulatorDeviceSets.testingPath().flatMap { FileManager.default.fileExists(atPath: $0) ? $0 : nil }
         return try await SimulatorInventoryReader(
             installations: installations.map(\.applicationURL), testingDeviceSet: .init(resolvedPath: testingPath),
-            readBootDates: { xcode, location in
+            readInventory: { xcode, location in
                 try await reads.read {
                     let set = try await SimulatorDeviceSet.load(xcodeURL: xcode, location: location)
-                    let devices = try await set.refresh()
-                    return Dictionary(devices.compactMap { device in
-                        device.lastBootDate.map { (device.identifier, $0) }
-                    }, uniquingKeysWith: { first, _ in first })
-                }
-            },
-            readCatalog: { xcode, location in
-                try await reads.read {
-                    try await SimulatorDeviceCatalog.read(xcodeURL: xcode, deviceSet: location,
-                        includeUnavailable: true, catalogXcodeURL: xcode)
+                    return try await set.inventory(includingBootDates: true)
                 }
             }
         ).read()
@@ -271,8 +262,7 @@ package enum LiveDeviceInventory {
 package struct SimulatorInventoryReader {
     package var installations: [URL]
     package var testingDeviceSet: DeviceSetLocation = .init()
-    package var readBootDates: ((URL, DeviceSetLocation) async throws -> [String: Date])? = nil
-    package var readCatalog: (URL, DeviceSetLocation) async throws -> [SimulatorHostDevice]
+    package var readInventory: (URL, DeviceSetLocation) async throws -> SimulatorInventorySnapshot
 
     package nonisolated(nonsending) func read() async throws -> DeviceInventorySnapshot {
         var devices: [InventoryDevice] = []
@@ -285,16 +275,13 @@ package struct SimulatorInventoryReader {
             for location in sets {
                 let path = location.path
                 do {
-                    let catalog = try await readCatalog(xcode, location)
-                    var bootDates: [String: Date] = [:]
-                    if let running = catalog.first(where: { $0.state == .booted }), let readBootDates {
-                        do { bootDates = try await readBootDates(xcode, running.address.location) }
-                        catch is CancellationError { throw CancellationError() }
-                        catch { issues.append(.init(source: .simulatorBootDates(xcodeURL: xcode, deviceSetPath: path), error: error)) }
+                    let snapshot = try await readInventory(xcode, location)
+                    for failure in snapshot.bootDateFailures {
+                        issues.append(.init(source: .simulatorBootDates(xcodeURL: xcode, deviceSetPath: path), error: failure))
                     }
-                    for record in catalog {
-                        let device = record.inventoryCopy(ownerXcodeURL: record.ownerXcodeURL,
-                                                          lastBootDate: record.state == .booted ? bootDates[record.identifier] : nil)
+                    let catalog = SimulatorDeviceCatalog.devices(in: snapshot, deviceSet: location,
+                        includeUnavailable: true, catalogXcodeURL: xcode)
+                    for device in catalog {
                         let item = InventoryDevice.simulator(device)
                         sources[item.id, default: []].insert(.simulators(xcodeURL: xcode, deviceSetPath: path))
                         if let position = positions[item.id] {
@@ -488,7 +475,7 @@ package enum SimulatorDeviceCatalog {
                 productFamily: supported ? device.productFamily : "", state: SimulatorDeviceState(rawValue: device.state) ?? .unknown,
                 catalogXcodeURL: device.isAvailable ? catalogXcodeURL : nil, deviceSet: deviceSet,
                 modelIdentifier: supported ? device.modelIdentifier : nil, deviceTypeIdentifier: device.deviceTypeIdentifier,
-                isAvailable: device.isAvailable, lastUsedAt: device.lastUsedAt,
+                isAvailable: device.isAvailable, lastUsedAt: device.lastUsedAt, lastBootDate: device.lastBootDate,
                 createdAt: device.dataPath.flatMap { path in
                     try? URL(filePath: path).deletingLastPathComponent().resourceValues(forKeys: [.creationDateKey]).creationDate
                 }, pairIdentifiers: Set(pairs.map(\.identifier)),

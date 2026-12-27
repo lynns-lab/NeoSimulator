@@ -1503,14 +1503,14 @@ struct HostModeControllerTests {
         let snapshot = SimulatorInventorySnapshot(devices: [
             .init(identifier: "phone", name: "iPhone", runtimeIdentifier: "ios", runtimeName: "iOS 27.0",
                   productFamily: "iPhone", state: 3, modelIdentifier: "iPhone19,2", deviceTypeIdentifier: "phone-type",
-                  isAvailable: true, lastUsedAt: nil, dataPath: nil),
+                  isAvailable: true, lastUsedAt: nil, lastBootDate: nil, dataPath: nil),
             .init(identifier: "missing", name: "Unavailable", runtimeIdentifier: "ios", runtimeName: "iOS 27.0",
                   productFamily: "iPhone", state: 1, modelIdentifier: nil, deviceTypeIdentifier: "phone-type",
-                  isAvailable: false, lastUsedAt: nil, dataPath: nil),
+                  isAvailable: false, lastUsedAt: nil, lastBootDate: nil, dataPath: nil),
             .init(identifier: "tv", name: "Apple TV", runtimeIdentifier: "tvos", runtimeName: "tvOS 27.0",
                   productFamily: "Apple TV", state: 1, modelIdentifier: nil, deviceTypeIdentifier: "tv-type",
-                  isAvailable: true, lastUsedAt: nil, dataPath: nil),
-        ], pairs: [])
+                  isAvailable: true, lastUsedAt: nil, lastBootDate: nil, dataPath: nil),
+        ], pairs: [], bootDateFailures: [])
         let devices = SimulatorDeviceCatalog.devices(in: snapshot)
         let clones = SimulatorDeviceCatalog.devices(in: snapshot, deviceSet: .init("/custom/XCTestDevices"))
         #expect(clones.allSatisfy { $0.deviceSetPath == "/custom/XCTestDevices" })
