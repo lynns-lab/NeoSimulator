@@ -1521,15 +1521,39 @@ private final class NativeDeviceSet: @unchecked Sendable {
         }
     }
 
+    /// One read can encounter the same native runtime or device type hundreds of times.
+    private struct ProfileValues<Value> {
+        // Hold each profile while its address serves as the key.
+        private var entries: [ObjectIdentifier: (profile: AnyObject, value: Value)] = [:]
+
+        mutating func value(for profile: AnyObject, read: (AnyObject) throws -> Value) rethrows -> Value {
+            let id = ObjectIdentifier(profile)
+            if let entry = entries[id] { return entry.value }
+            let value = try read(profile)
+            entries[id] = (profile, value)
+            return value
+        }
+    }
+
     func readInventory(includingBootDates: Bool) throws -> SimulatorInventorySnapshot {
         let opened = try open(), messages = interface.inventory
+        var runtimeNames = ProfileValues<String?>()
+        var types = ProfileValues<(family: String?, model: String?, identifier: String?)>()
         var bootDateFailures: [any Error] = []
         let devices = try unsafe interface.devicesByUDID.unsafeInvoke(on: opened.object).allValues.compactMap { object -> SimulatorInventorySnapshot.Device? in
             let object = object as AnyObject
             guard let identifier = try unsafe interface.identifier.unsafeInvoke(on: object)?.uuidString else { return nil }
             let runtimeID = try unsafe interface.deviceRuntimeIdentifier.unsafeInvoke(on: object) ?? ""
-            let runtime = try unsafe interface.deviceRuntime.unsafeInvoke(on: object)
-            let type = try unsafe interface.deviceType.unsafeInvoke(on: object)
+            let runtimeName = try unsafe interface.deviceRuntime.unsafeInvoke(on: object).flatMap { runtime in
+                try runtimeNames.value(for: runtime) { try unsafe interface.runtimeName.unsafeInvoke(on: $0) }
+            }
+            let type = try unsafe interface.deviceType.unsafeInvoke(on: object).map { type in
+                try types.value(for: type) { profile in
+                    try unsafe (messages.productFamily.unsafeInvoke(on: profile),
+                                messages.modelIdentifier.unsafeInvoke(on: profile),
+                                interface.deviceTypeIdentifier.unsafeInvoke(on: profile))
+                }
+            }
             let state = try unsafe interface.guest.state.unsafeInvoke(on: object)
             // SimDevice.available already validates its runtime, including the required files.
             let available = try unsafe messages.available.unsafeInvoke(on: object)
@@ -1543,11 +1567,11 @@ private final class NativeDeviceSet: @unchecked Sendable {
                 identifier: identifier,
                 name: unsafe interface.name.unsafeInvoke(on: object) ?? "iOS Simulator",
                 runtimeIdentifier: runtimeID,
-                runtimeName: runtime.flatMap { try unsafe interface.runtimeName.unsafeInvoke(on: $0) } ?? runtimeID,
-                productFamily: type.flatMap { try unsafe messages.productFamily.unsafeInvoke(on: $0) } ?? "",
+                runtimeName: runtimeName ?? runtimeID,
+                productFamily: type?.family ?? "",
                 state: state,
-                modelIdentifier: type.flatMap { try unsafe messages.modelIdentifier.unsafeInvoke(on: $0) },
-                deviceTypeIdentifier: type.flatMap { try unsafe interface.deviceTypeIdentifier.unsafeInvoke(on: $0) },
+                modelIdentifier: type?.model,
+                deviceTypeIdentifier: type?.identifier,
                 isAvailable: available,
                 lastUsedAt: unsafe messages.lastUsedAt.unsafeInvoke(on: object).map { $0 as Date },
                 lastBootDate: boot,
