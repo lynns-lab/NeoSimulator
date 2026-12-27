@@ -1,4 +1,5 @@
 import NeoSimulatorDeviceIO
+import Darwin
 import Foundation
 
 extension CoreDeviceInventoryRecord {
@@ -495,6 +496,7 @@ package enum SimulatorDeviceCatalog {
         }
     }
 
+    /// Returns records for lookup. Lists are ordered once after merging installations and device sets.
     @concurrent
     package static func read(xcodeURL: URL, deviceSet: DeviceSetLocation = .init(), includeUnavailable: Bool = false,
                              catalogXcodeURL: URL? = nil) async throws -> [SimulatorHostDevice] {
@@ -510,7 +512,7 @@ package enum SimulatorDeviceCatalog {
         snapshot.devices.compactMap { record in
             guard includeUnavailable || (record.isAvailable && supportedFamilies.contains(record.productFamily)) else { return nil }
             return device(record, in: snapshot, deviceSet: deviceSet, catalogXcodeURL: catalogXcodeURL)
-        }.sorted(by: orderedBefore)
+        }
     }
 
     private static let supportedFamilies: Set<String> = ["iPhone", "iPad", "Apple TV", "Apple Watch", "Apple Vision"]
@@ -528,12 +530,20 @@ package enum SimulatorDeviceCatalog {
             catalogXcodeURL: device.isAvailable ? catalogXcodeURL : nil, deviceSet: deviceSet,
             modelIdentifier: supported ? device.modelIdentifier : nil, deviceTypeIdentifier: device.deviceTypeIdentifier,
             isAvailable: device.isAvailable, lastUsedAt: device.lastUsedAt, lastBootDate: device.lastBootDate,
-            createdAt: device.dataPath.flatMap { path in
-                try? URL(filePath: path).deletingLastPathComponent().resourceValues(forKeys: [.creationDateKey]).creationDate
-            }, pairIdentifiers: Set(pairs.map(\.identifier)),
+            createdAt: device.dataPath.flatMap(creationDate), pairIdentifiers: Set(pairs.map(\.identifier)),
             activePairedDeviceID: pairs.first(where: \.isActive).map {
                 .simulator(DeviceAddress(identifier: $0.watch == device.identifier ? $0.phone : $0.watch, in: deviceSet))
             })
+    }
+
+    private static func creationDate(forDataPath path: String) -> Date? {
+        let directory = URL(filePath: path).deletingLastPathComponent()
+        var info = stat()
+        guard lstat(directory.path, &info) == 0 else { return nil }
+        // Match URL's creation date for links and keep fractional seconds at the precision of Date's reference epoch.
+        let birth = info.st_birthtimespec
+        let seconds = Double(birth.tv_sec) - Date.timeIntervalBetween1970AndReferenceDate
+        return Date(timeIntervalSinceReferenceDate: seconds + Double(birth.tv_nsec) * 1e-9)
     }
 
     /// A failed testing catalog leaves the normal devices available. Cancellation ends the read instead,
@@ -550,7 +560,7 @@ package enum SimulatorDeviceCatalog {
     }
 
     fileprivate static func orderedBefore(_ lhs: SimulatorHostDevice, _ rhs: SimulatorHostDevice) -> Bool {
-        let order = lhs.runtimeName.compare(rhs.runtimeName, options: .numeric)
+        let order = lhs.runtimeName == rhs.runtimeName ? .orderedSame : lhs.runtimeName.compare(rhs.runtimeName, options: .numeric)
         return order == .orderedSame
             ? lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
             : order == .orderedDescending

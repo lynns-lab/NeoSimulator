@@ -207,12 +207,17 @@ struct DeviceInventoryTests {
         #expect(orphan.lastUsedAt == Date(timeIntervalSince1970: 0.25))
     }
 
-    @Test func unusedSimulatorKeepsItsCreationDateThroughInventoryJoins() async throws {
+    @Test(arguments: [false, true])
+    func unusedSimulatorKeepsItsCreationDateThroughInventoryJoins(symbolicLink: Bool) async throws {
         let directory = URL.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
-        let createdAt = try #require(directory.resourceValues(forKeys: [.creationDateKey]).creationDate)
-        let catalog = Self.catalog(dataPath: directory.appending(path: "data").path)
+        let deviceDirectory = symbolicLink ? directory.appending(path: "Device Link") : directory
+        if symbolicLink {
+            try FileManager.default.createSymbolicLink(at: deviceDirectory, withDestinationURL: directory.appending(path: "missing"))
+        }
+        let createdAt = try #require(deviceDirectory.resourceValues(forKeys: [.creationDateKey]).creationDate)
+        let catalog = Self.catalog(dataPath: deviceDirectory.appending(path: "data").path)
         let decoded = SimulatorDeviceCatalog.devices(in: catalog)
         let device = try #require(decoded.first)
         #expect(device.lastUsedAt == nil && device.createdAt == createdAt)
@@ -305,6 +310,19 @@ struct DeviceInventoryTests {
         let installations = try await inspector.discoverXcodes(searchLocations: [fixture.applicationsURL, regularFile])
 
         #expect(installations.map(\.applicationURL) == [fixture.targetXcodeURL])
+    }
+
+    @Test func inventoryOrdersNewDevicesByRuntimeThenByName() async throws {
+        func record(_ name: String, _ runtime: String) -> SimulatorInventorySnapshot.Device {
+            .init(identifier: name, name: name, runtimeIdentifier: runtime, runtimeName: runtime,
+                productFamily: "iPhone", state: 1, modelIdentifier: nil, deviceTypeIdentifier: nil,
+                isAvailable: true, lastUsedAt: nil, lastBootDate: nil, dataPath: nil)
+        }
+        let catalog = SimulatorInventorySnapshot(devices: [
+            record("Phone 1", "iOS 9.3"), record("Phone 10", "iOS 27.3"), record("Phone 2", "iOS 27.3")
+        ], pairs: [], bootDateFailures: [])
+        let inventory = try await SimulatorInventoryReader(installations: [URL(filePath: "/Xcode.app")]) { _, _ in catalog }.read()
+        #expect(inventory.devices.map(\.name) == ["Phone 2", "Phone 10", "Phone 1"])
     }
 
     @Test(.timeLimit(.minutes(1))) func testingCatalogFailurePreservesNormalDevicesAndReportsItsExactSource() async throws {
