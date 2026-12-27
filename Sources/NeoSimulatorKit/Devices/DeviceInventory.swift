@@ -246,9 +246,9 @@ package enum LiveDeviceInventory {
         do { installations = try await XcodeInstallationInspector(reads: reads).discoverXcodes() }
         catch is CancellationError { throw CancellationError() }
         catch { return DeviceInventorySnapshot(devices: [], issues: [.init(source: .simulators(xcodeURL: nil, deviceSetPath: nil), error: error)]) }
-        let testingPath = SimulatorDeviceSets.testingPath().flatMap { FileManager.default.fileExists(atPath: $0) ? $0 : nil }
+        let testingSet = try await SimulatorDeviceSets.existingTestingSet()
         return try await SimulatorInventoryReader(
-            installations: installations.map(\.applicationURL), testingDeviceSet: .init(resolvedPath: testingPath),
+            installations: installations.map(\.applicationURL), testingDeviceSet: testingSet,
             readInventory: { xcode, location in
                 try await reads.read {
                     let set = try await SimulatorDeviceSet.load(xcodeURL: xcode, location: location)
@@ -259,45 +259,66 @@ package enum LiveDeviceInventory {
     }
 }
 
-package struct SimulatorInventoryReader {
+package struct SimulatorInventoryReader: Sendable {
     package var installations: [URL]
-    package var testingDeviceSet: DeviceSetLocation = .init()
-    package var readInventory: (URL, DeviceSetLocation) async throws -> SimulatorInventorySnapshot
+    package var testingDeviceSet: DeviceSetLocation? = nil
+    package var readInventory: @Sendable (URL, DeviceSetLocation) async throws -> SimulatorInventorySnapshot
 
-    package nonisolated(nonsending) func read() async throws -> DeviceInventorySnapshot {
+    private typealias Source = (xcode: URL, location: DeviceSetLocation)
+
+    @concurrent
+    package func read() async throws -> DeviceInventorySnapshot {
+        var sets = [DeviceSetLocation()]
+        if let testingDeviceSet { sets.append(testingDeviceSet) }
+        let requests: [Source] = installations.flatMap { xcode in sets.map { (xcode, $0) } }
+        let catalogs = try await SimulatorDeviceCatalog.readAll(requests) { source in
+            try await readInventory(source.xcode, source.location)
+        }
+        // Building a row reads its directory's creation date. Most installations list the same devices.
+        let inventory = try await performBlockingIO { Self.merge(catalogs) }
+        try Task.checkCancellation()
+        return inventory
+    }
+
+    private static func merge(
+        _ catalogs: [(source: Source, result: Result<SimulatorInventorySnapshot, any Error>)]
+    ) -> DeviceInventorySnapshot {
         var devices: [InventoryDevice] = []
         var positions: [DeviceInventoryID: Int] = [:]
         var issues: [DeviceInventoryIssue] = []
         var sources: [DeviceInventoryID: Set<DeviceInventoryIssue.Source>] = [:]
-        var sets = [DeviceSetLocation()]
-        if testingDeviceSet.path != nil { sets.append(testingDeviceSet) }
-        for xcode in installations {
-            for location in sets {
-                let path = location.path
-                do {
-                    let snapshot = try await readInventory(xcode, location)
-                    for failure in snapshot.bootDateFailures {
-                        issues.append(.init(source: .simulatorBootDates(xcodeURL: xcode, deviceSetPath: path), error: failure))
+        for (catalog, result) in catalogs {
+            let location = catalog.location
+            let source = DeviceInventoryIssue.Source.simulators(xcodeURL: catalog.xcode, deviceSetPath: location.path)
+            let snapshot: SimulatorInventorySnapshot
+            do { snapshot = try result.get() }
+            catch {
+                issues.append(.init(source: source, error: error))
+                continue
+            }
+            for failure in snapshot.bootDateFailures {
+                issues.append(.init(source: .simulatorBootDates(xcodeURL: catalog.xcode, deviceSetPath: location.path), error: failure))
+            }
+            var additions: [SimulatorHostDevice] = []
+            for record in snapshot.devices {
+                let id = DeviceInventoryID.simulator(DeviceAddress(identifier: record.identifier, in: location))
+                sources[id, default: []].insert(source)
+                let position = positions[id]
+                if let position, devices[position].isAvailable || !record.isAvailable {
+                    if case .simulator(let previous) = devices[position], previous.state == .booted,
+                       previous.lastBootDate == nil, let date = record.lastBootDate {
+                        devices[position] = .simulator(previous.inventoryCopy(ownerXcodeURL: previous.ownerXcodeURL, lastBootDate: date))
                     }
-                    let catalog = SimulatorDeviceCatalog.devices(in: snapshot, deviceSet: location,
-                        includeUnavailable: true, catalogXcodeURL: xcode)
-                    for device in catalog {
-                        let item = InventoryDevice.simulator(device)
-                        sources[item.id, default: []].insert(.simulators(xcodeURL: xcode, deviceSetPath: path))
-                        if let position = positions[item.id] {
-                            if !devices[position].isAvailable && item.isAvailable { devices[position] = item }
-                            else if case .simulator(let previous) = devices[position], previous.state == .booted,
-                                    previous.lastBootDate == nil, let date = device.lastBootDate {
-                                devices[position] = .simulator(previous.inventoryCopy(ownerXcodeURL: previous.ownerXcodeURL,
-                                                                                     lastBootDate: date))
-                            }
-                        } else {
-                            positions[item.id] = devices.count
-                            devices.append(item)
-                        }
-                    }
-                } catch is CancellationError { throw CancellationError() }
-                catch { issues.append(.init(source: .simulators(xcodeURL: xcode, deviceSetPath: path), error: error)) }
+                    continue
+                }
+                let device = SimulatorDeviceCatalog.device(record, in: snapshot, deviceSet: location, catalogXcodeURL: catalog.xcode)
+                if let position { devices[position] = .simulator(device) }
+                else { additions.append(device) }
+            }
+            additions.sort(by: SimulatorDeviceCatalog.orderedBefore)
+            for device in additions {
+                positions[device.inventoryID] = devices.count
+                devices.append(.simulator(device))
             }
         }
         return DeviceInventorySnapshot(devices: devices, issues: issues, sources: sources)
@@ -454,48 +475,81 @@ package struct SimulatorHostFailure: Error, LocalizedError, Sendable {
 }
 
 package enum SimulatorDeviceCatalog {
+    /// Reads independent sources together. Preserve discovery order for Xcode preference and failure reporting.
+    package static func readAll<Source: Sendable, Value: Sendable>(
+        _ sources: [Source], read: @escaping @Sendable (Source) async throws -> Value
+    ) async throws -> [(source: Source, result: Result<Value, any Error>)] {
+        try await withThrowingTaskGroup(of: (Int, Result<Value, any Error>).self) { group in
+            for (index, source) in sources.enumerated() {
+                group.addTask {
+                    try Task.checkCancellation()
+                    do { return (index, .success(try await read(source))) }
+                    catch is CancellationError { throw CancellationError() }
+                    catch { return (index, .failure(error)) }
+                }
+            }
+            var results: [(Int, Result<Value, any Error>)] = []
+            for try await result in group { results.append(result) }
+            try Task.checkCancellation()
+            return results.sorted { $0.0 < $1.0 }.map { (sources[$0.0], $0.1) }
+        }
+    }
+
     @concurrent
     package static func read(xcodeURL: URL, deviceSet: DeviceSetLocation = .init(), includeUnavailable: Bool = false,
                              catalogXcodeURL: URL? = nil) async throws -> [SimulatorHostDevice] {
         let set = try await SimulatorDeviceSet.load(xcodeURL: xcodeURL, location: deviceSet)
-        return devices(in: try await set.inventory(), deviceSet: set.address.location,
-                       includeUnavailable: includeUnavailable, catalogXcodeURL: catalogXcodeURL)
+        let snapshot = try await set.inventory()
+        return try await performBlockingIO {
+            devices(in: snapshot, deviceSet: set.address.location, includeUnavailable: includeUnavailable, catalogXcodeURL: catalogXcodeURL)
+        }
     }
 
     package static func devices(in snapshot: SimulatorInventorySnapshot, deviceSet: DeviceSetLocation = .init(),
                                 includeUnavailable: Bool = false, catalogXcodeURL: URL? = nil) -> [SimulatorHostDevice] {
-        let supportedFamilies: Set<String> = ["iPhone", "iPad", "Apple TV", "Apple Watch", "Apple Vision"]
-        return snapshot.devices.compactMap { device in
-            let supported = supportedFamilies.contains(device.productFamily)
-            guard includeUnavailable || (device.isAvailable && supported) else { return nil }
-            let pairs = snapshot.pairs.filter { $0.watch == device.identifier || $0.phone == device.identifier }
-            return SimulatorHostDevice(identifier: device.identifier, name: device.name,
-                descriptiveName: "\(device.name) — \(device.runtimeName)",
-                runtimeIdentifier: device.runtimeIdentifier, runtimeName: device.runtimeName,
-                productFamily: supported ? device.productFamily : "", state: SimulatorDeviceState(rawValue: device.state) ?? .unknown,
-                catalogXcodeURL: device.isAvailable ? catalogXcodeURL : nil, deviceSet: deviceSet,
-                modelIdentifier: supported ? device.modelIdentifier : nil, deviceTypeIdentifier: device.deviceTypeIdentifier,
-                isAvailable: device.isAvailable, lastUsedAt: device.lastUsedAt, lastBootDate: device.lastBootDate,
-                createdAt: device.dataPath.flatMap { path in
-                    try? URL(filePath: path).deletingLastPathComponent().resourceValues(forKeys: [.creationDateKey]).creationDate
-                }, pairIdentifiers: Set(pairs.map(\.identifier)),
-                activePairedDeviceID: pairs.first(where: \.isActive).map {
-                    .simulator(DeviceAddress(identifier: $0.watch == device.identifier ? $0.phone : $0.watch, in: deviceSet))
-                })
+        snapshot.devices.compactMap { record in
+            guard includeUnavailable || (record.isAvailable && supportedFamilies.contains(record.productFamily)) else { return nil }
+            return device(record, in: snapshot, deviceSet: deviceSet, catalogXcodeURL: catalogXcodeURL)
         }.sorted(by: orderedBefore)
+    }
+
+    private static let supportedFamilies: Set<String> = ["iPhone", "iPad", "Apple TV", "Apple Watch", "Apple Vision"]
+
+    fileprivate static func device(
+        _ device: SimulatorInventorySnapshot.Device, in snapshot: SimulatorInventorySnapshot, deviceSet: DeviceSetLocation,
+        catalogXcodeURL: URL?
+    ) -> SimulatorHostDevice {
+        let supported = supportedFamilies.contains(device.productFamily)
+        let pairs = snapshot.pairs.filter { $0.watch == device.identifier || $0.phone == device.identifier }
+        return SimulatorHostDevice(identifier: device.identifier, name: device.name,
+            descriptiveName: "\(device.name) — \(device.runtimeName)",
+            runtimeIdentifier: device.runtimeIdentifier, runtimeName: device.runtimeName,
+            productFamily: supported ? device.productFamily : "", state: SimulatorDeviceState(rawValue: device.state) ?? .unknown,
+            catalogXcodeURL: device.isAvailable ? catalogXcodeURL : nil, deviceSet: deviceSet,
+            modelIdentifier: supported ? device.modelIdentifier : nil, deviceTypeIdentifier: device.deviceTypeIdentifier,
+            isAvailable: device.isAvailable, lastUsedAt: device.lastUsedAt, lastBootDate: device.lastBootDate,
+            createdAt: device.dataPath.flatMap { path in
+                try? URL(filePath: path).deletingLastPathComponent().resourceValues(forKeys: [.creationDateKey]).creationDate
+            }, pairIdentifiers: Set(pairs.map(\.identifier)),
+            activePairedDeviceID: pairs.first(where: \.isActive).map {
+                .simulator(DeviceAddress(identifier: $0.watch == device.identifier ? $0.phone : $0.watch, in: deviceSet))
+            })
     }
 
     /// A failed testing catalog leaves the normal devices available. Cancellation ends the read instead,
     /// because the testing devices did not go away.
-    package nonisolated(nonsending) static func appendingTestingDevices(
-        to devices: [SimulatorHostDevice], readTesting: () async throws -> [SimulatorHostDevice], onFailure: (any Error) -> Void
+    package nonisolated(nonsending) static func combinedDevices(
+        readDefault: () async throws -> [SimulatorHostDevice],
+        readTesting: @Sendable () async throws -> [SimulatorHostDevice], onFailure: (any Error) -> Void
     ) async throws -> [SimulatorHostDevice] {
-        do { return devices + (try await readTesting()) }
+        async let testing = readTesting()
+        let devices = try await readDefault()
+        do { return devices + (try await testing) }
         catch is CancellationError { throw CancellationError() }
         catch { onFailure(error); return devices }
     }
 
-    private static func orderedBefore(_ lhs: SimulatorHostDevice, _ rhs: SimulatorHostDevice) -> Bool {
+    fileprivate static func orderedBefore(_ lhs: SimulatorHostDevice, _ rhs: SimulatorHostDevice) -> Bool {
         let order = lhs.runtimeName.compare(rhs.runtimeName, options: .numeric)
         return order == .orderedSame
             ? lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
@@ -504,6 +558,13 @@ package enum SimulatorDeviceCatalog {
 }
 
 package enum SimulatorDeviceSets {
+    package static func existingTestingSet() async throws -> DeviceSetLocation? {
+        try await performBlockingIO {
+            guard let path = testingPath(), FileManager.default.fileExists(atPath: path) else { return nil }
+            return DeviceSetLocation(resolvedPath: path)
+        }
+    }
+
     package static func testingPath() -> String? {
         let renderer = UserDefaults(suiteName: ToolConstants.neoHostBundleIdentifier)
         let manager = ToolConstants.managerDefaults

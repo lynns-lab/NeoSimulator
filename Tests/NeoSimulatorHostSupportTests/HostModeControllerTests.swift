@@ -1499,7 +1499,7 @@ struct HostModeControllerTests {
 }
 
 @Suite struct SimulatorDeviceCatalogTests {
-    @Test func menusListAvailableDevicesAcrossSupportedFamilies() async throws {
+    @Test(.timeLimit(.minutes(1))) func menusListAvailableDevicesAcrossSupportedFamilies() async throws {
         let snapshot = SimulatorInventorySnapshot(devices: [
             .init(identifier: "phone", name: "iPhone", runtimeIdentifier: "ios", runtimeName: "iOS 27.0",
                   productFamily: "iPhone", state: 3, modelIdentifier: "iPhone19,2", deviceTypeIdentifier: "phone-type",
@@ -1516,7 +1516,17 @@ struct HostModeControllerTests {
         #expect(clones.allSatisfy { $0.deviceSetPath == "/custom/XCTestDevices" })
         #expect(devices.allSatisfy { $0.deviceSetPath == nil })
         var reportedFailure = false
-        let available = try await SimulatorDeviceCatalog.appendingTestingDevices(to: devices, readTesting: {
+        let started = AsyncStream<Void>.makeStream()
+        let both = try await SimulatorDeviceCatalog.combinedDevices(readDefault: {
+            for await _ in started.stream { break }
+            try Task.checkCancellation()
+            return devices
+        }, readTesting: {
+            started.continuation.finish()
+            return clones
+        }, onFailure: { Issue.record($0) })
+        #expect(both == devices + clones)
+        let available = try await SimulatorDeviceCatalog.combinedDevices(readDefault: { devices }, readTesting: {
             throw HostOperationError.io("testing-catalog", "unavailable alternate device set")
         }, onFailure: { error in reportedFailure = (error as? HostOperationError)?.identifier == "testing-catalog" })
         #expect(available == devices)
@@ -1524,8 +1534,8 @@ struct HostModeControllerTests {
         reportedFailure = false
         // A stopped read says nothing about the testing devices, so it neither omits them nor reports them unavailable.
         await #expect(throws: CancellationError.self) {
-            _ = try await SimulatorDeviceCatalog.appendingTestingDevices(to: devices, readTesting: { throw CancellationError() },
-                                                                         onFailure: { _ in reportedFailure = true })
+            _ = try await SimulatorDeviceCatalog.combinedDevices(readDefault: { devices }, readTesting: { throw CancellationError() },
+                                                                  onFailure: { _ in reportedFailure = true })
         }
         #expect(!reportedFailure)
         #expect(Set(devices.map(\.identifier)) == ["phone", "tv"])
