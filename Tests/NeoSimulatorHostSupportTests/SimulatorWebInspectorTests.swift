@@ -11,7 +11,7 @@ struct SimulatorWebInspectorTests {
         typealias Reply = (_ selector: String, _ arguments: [String: Any]) throws -> Void
 
         let socketPath: String
-        private let listener: Int32
+        private let listener: any DispatchSourceRead
         /// The selectors that a connection sent, in order, which end when its client closes it.
         private let arrivals: AsyncStream<String?>
 
@@ -41,26 +41,29 @@ struct SimulatorWebInspectorTests {
             try #require(bound == 0 && listen(listener, 4) == 0)
             let (arrivals, arrived) = AsyncStream.makeStream(of: String?.self)
             self.socketPath = socketPath
-            self.listener = listener
             self.arrivals = arrivals
-            Thread.detachNewThread {
-                var closing = closing
-                while true {
-                    let accepted = accept(listener, nil, nil)
-                    guard accepted >= 0 else { return }
-                    let connection = WebInspectorConnection(descriptor: accepted)
-                    // The connection ends when its client closes it.
-                    while let message = try? connection.receive(until: .now + .seconds(30)) {
-                        arrived.yield(message.selector)
-                        if message.selector == closing {
-                            closing = nil
-                            break
-                        }
-                        try? answer(message) { try connection.send($0, $1) }
+            let source = DispatchSource.makeReadSource(
+                fileDescriptor: listener, queue: DispatchQueue(label: "SimulatorWebInspectorTests.Service"))
+            self.listener = source
+            var closing = closing
+            source.setEventHandler {
+                let accepted = accept(listener, nil, nil)
+                guard accepted >= 0 else { return }
+                let connection = WebInspectorConnection(descriptor: accepted)
+                // The connection ends when its client closes it.
+                while let message = try? connection.receive(until: .now + .seconds(30)) {
+                    arrived.yield(message.selector)
+                    if message.selector == closing {
+                        closing = nil
+                        break
                     }
-                    arrived.yield(nil)
+                    try? answer(message) { try connection.send($0, $1) }
                 }
+                arrived.yield(nil)
             }
+            // The descriptor must outlive any handler still serving the previous client.
+            source.setCancelHandler { close(listener) }
+            source.activate()
         }
 
         /// What the next connection sent, once its client has closed it.
@@ -74,7 +77,7 @@ struct SimulatorWebInspectorTests {
         }
 
         deinit {
-            close(listener)
+            listener.cancel()
             try? FileManager.default.removeItem(atPath: (socketPath as NSString).deletingLastPathComponent)
         }
     }
