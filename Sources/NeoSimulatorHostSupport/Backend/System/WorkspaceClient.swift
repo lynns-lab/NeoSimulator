@@ -9,6 +9,11 @@ package struct RunningApplication: Equatable, Sendable {
     package let bundleIdentifier: String?
     package let bundleURL: URL?
 
+    @MainActor fileprivate init(_ application: NSRunningApplication) {
+        self.init(processIdentifier: application.processIdentifier, bundleURL: application.bundleURL,
+                  bundleIdentifier: application.bundleIdentifier)
+    }
+
     package init(
         processIdentifier: pid_t,
         bundleURL: URL?,
@@ -209,14 +214,16 @@ package struct WorkspaceClient: Sendable {
         },
         terminateDeviceHubs: { expectedApplicationURL in
             let running = runningApplications(withBundleIdentifier: ToolConstants.deviceHubBundleIdentifier)
-            var expectedURLs = [expectedApplicationURL]
-            for application in running {
-                guard let url = application.bundleURL else {
-                    throw HostOperationError.configuration("device-hub-identity", "A running Device Hub has no application URL.")
+            let expectedURLs = running.isEmpty ? [expectedApplicationURL] : try await performBlockingIO {
+                try [expectedApplicationURL] + running.map { application in
+                    guard let url = application.bundleURL else {
+                        throw HostOperationError.configuration("device-hub-identity", "A running Device Hub has no application URL.")
+                    }
+                    try CodeSignatureValidator.live.validateAppleApplication(url, ToolConstants.deviceHubBundleIdentifier)
+                    return url
                 }
-                try CodeSignatureValidator.live.validateAppleApplication(url, ToolConstants.deviceHubBundleIdentifier)
-                expectedURLs.append(url)
             }
+            try Task.checkCancellation()
             return try await terminateApplications(
                 ManagedApplicationIdentity(displayName: "Device Hub", bundleIdentifier: ToolConstants.deviceHubBundleIdentifier,
                         expectedURLs: expectedURLs, errorIdentifier: "device-hub", terminationRequest: .deviceHubHandoff
@@ -239,86 +246,17 @@ package struct WorkspaceClient: Sendable {
             )
         },
         openNeoHost: { applicationURL, xcodeURL, deviceIdentifier in
-                try await deviceHubCompanions?.start(xcodeURL: xcodeURL)
-            guard Bundle(url: applicationURL)?.bundleIdentifier
-                    == ToolConstants.neoHostBundleIdentifier
-            else {
-                throw HostOperationError.configuration(
-                    "neo-host-bundle",
-                    "refusing to launch \(applicationURL.path) because it is not \(ToolConstants.neoHostBundleIdentifier)"
-                )
+            try await deviceHubCompanions?.start(xcodeURL: xcodeURL)
+            try await performBlockingIO {
+                guard Bundle(url: applicationURL)?.bundleIdentifier == ToolConstants.neoHostBundleIdentifier else {
+                    throw HostOperationError.configuration("neo-host-bundle",
+                        "refusing to launch \(applicationURL.path) because it is not \(ToolConstants.neoHostBundleIdentifier)")
+                }
             }
-
             try await waitForPreviousRendererOwners(at: applicationURL)
             try Task.checkCancellation()
-            let startupDirectory = try makeNeoHostStartupDirectory()
-            defer {
-                try? FileManager.default.removeItem(at: startupDirectory)
-            }
-            let startupResultURL = startupDirectory.appendingPathComponent(
-                "result",
-                isDirectory: false
-            )
-
-            let configuration = NSWorkspace.OpenConfiguration()
-            configuration.activates = !headlessRenderers
-            configuration.createsNewApplicationInstance = true
-            configuration.allowsRunningApplicationSubstitution = false
-            configuration.arguments = rendererLaunchArguments(owner: try RendererOwnerIdentity.current(),
-                startupResultURL: startupResultURL, xcodeURL: xcodeURL, deviceIdentifier: deviceIdentifier, headless: headlessRenderers)
-
-            try Task.checkCancellation()
-            let application = try await NSWorkspace.shared.openApplication(
-                at: applicationURL,
-                configuration: configuration
-            )
-            let identity = ManagedApplicationIdentity(
-                displayName: "NeoSimulator",
-                bundleIdentifier: ToolConstants.neoHostBundleIdentifier,
-                expectedURLs: [applicationURL],
-                errorIdentifier: "neo-host",
-                terminationRequest: .rendererHandoff
-            )
-            do {
-                guard application.bundleIdentifier
-                        == ToolConstants.neoHostBundleIdentifier
-                else {
-                    throw HostOperationError.configuration(
-                        "neo-host-identifier",
-                        "LaunchServices opened pid \(application.processIdentifier) with bundle identifier \(application.bundleIdentifier ?? "unknown"); expected \(ToolConstants.neoHostBundleIdentifier)"
-                    )
-                }
-                guard let openedURL = application.bundleURL else {
-                    throw HostOperationError.io(
-                        "neo-host-launch",
-                        "LaunchServices opened the standalone simulator host without a bundle URL"
-                    )
-                }
-
-                let expected = normalized(applicationURL)
-                let observed = normalized(openedURL)
-                guard observed == expected else {
-                    throw HostOperationError.configuration(
-                        "neo-host-substitution",
-                        "requested \(expected.path), but LaunchServices opened \(observed.path)"
-                    )
-                }
-                try await waitForNeoHostStartup(resultURL: startupResultURL, processIdentifier: application.processIdentifier,
-                                                isTerminated: { application.isTerminated })
-                try Task.checkCancellation()
-                return observed
-            } catch let launchError {
-                guard application.bundleIdentifier == ToolConstants.neoHostBundleIdentifier,
-                      application.bundleURL.map(normalized) == normalized(applicationURL) else { throw launchError }
-                let waiter = ApplicationTerminationWaiter(
-                    application: application,
-                    identity: identity,
-                    timeoutInterval: 10
-                )
-                try await finishFailedNeoHostLaunch(launchError, processIdentifier: application.processIdentifier) {
-                    try await waiter.terminate()
-                }
-            }
+            return try await launchRenderer(at: applicationURL, xcodeURL: xcodeURL,
+                                            deviceIdentifier: deviceIdentifier, headless: headlessRenderers)
         },
         openDeviceHub: { xcode in
             let applicationURL = xcode.deviceHubApplicationURL
@@ -329,7 +267,8 @@ package struct WorkspaceClient: Sendable {
             try Task.checkCancellation()
             let app = try await NSWorkspace.shared.openApplication(at: applicationURL, configuration: configuration)
             guard app.bundleIdentifier == ToolConstants.deviceHubBundleIdentifier,
-                  app.bundleURL.map(normalized) == normalized(applicationURL) else {
+                  let openedURL = app.bundleURL,
+                  try await performBlockingIO({ sameApplication(openedURL, applicationURL) }) else {
                 throw HostOperationError.configuration("device-hub-substitution", "LaunchServices opened an unexpected Device Hub application")
             }
             deviceHubCompanions?.observeDeviceHub(
@@ -361,6 +300,75 @@ package struct WorkspaceClient: Sendable {
 
     ) }
 
+    @MainActor private static func launchRenderer(at applicationURL: URL, xcodeURL: URL,
+        deviceIdentifier: String?, headless: Bool) async throws -> URL {
+        try await withStartupResult { startupResultURL in
+            let configuration = NSWorkspace.OpenConfiguration()
+            configuration.activates = !headless
+            configuration.createsNewApplicationInstance = true
+            configuration.allowsRunningApplicationSubstitution = false
+            configuration.arguments = rendererLaunchArguments(owner: try RendererOwnerIdentity.current(),
+                startupResultURL: startupResultURL, xcodeURL: xcodeURL, deviceIdentifier: deviceIdentifier, headless: headless)
+
+            try Task.checkCancellation()
+            let application = try await NSWorkspace.shared.openApplication(
+                at: applicationURL,
+                configuration: configuration
+            )
+            let identity = ManagedApplicationIdentity(
+                displayName: "NeoSimulator",
+                bundleIdentifier: ToolConstants.neoHostBundleIdentifier,
+                expectedURLs: [applicationURL],
+                errorIdentifier: "neo-host",
+                terminationRequest: .rendererHandoff
+            )
+            do {
+                guard application.bundleIdentifier
+                        == ToolConstants.neoHostBundleIdentifier
+                else {
+                    throw HostOperationError.configuration(
+                        "neo-host-identifier",
+                        "LaunchServices opened pid \(application.processIdentifier) with bundle identifier \(application.bundleIdentifier ?? "unknown"); expected \(ToolConstants.neoHostBundleIdentifier)"
+                    )
+                }
+                guard let openedURL = application.bundleURL else {
+                    throw HostOperationError.io(
+                        "neo-host-launch",
+                        "LaunchServices opened the standalone simulator host without a bundle URL"
+                    )
+                }
+
+                let (expected, observed) = try await performBlockingIO {
+                    (resolvedApplicationURL(applicationURL), resolvedApplicationURL(openedURL))
+                }
+                guard observed == expected else {
+                    throw HostOperationError.configuration(
+                        "neo-host-substitution",
+                        "requested \(expected.path), but LaunchServices opened \(observed.path)"
+                    )
+                }
+                try await waitForNeoHostStartup(resultURL: startupResultURL, processIdentifier: application.processIdentifier,
+                                                isTerminated: { application.isTerminated })
+                try Task.checkCancellation()
+                return observed
+            } catch let launchError {
+                guard application.bundleIdentifier == ToolConstants.neoHostBundleIdentifier,
+                      let openedURL = application.bundleURL,
+                      try await performBlockingIO({ sameApplication(openedURL, applicationURL) }) else {
+                    throw launchError
+                }
+                let waiter = ApplicationTerminationWaiter(
+                    application: application,
+                    identity: identity,
+                    timeoutInterval: 10
+                )
+                try await finishFailedNeoHostLaunch(launchError, processIdentifier: application.processIdentifier) {
+                    try await waiter.terminate()
+                }
+            }
+        }
+    }
+
     @MainActor package static func terminateDeviceHubCompanion(_ application: NSRunningApplication, at url: URL)
         async throws
     {
@@ -382,16 +390,8 @@ package struct WorkspaceClient: Sendable {
     @MainActor private static func waitForPreviousRendererOwners(at applicationURL: URL) async throws {
         let applications = NSRunningApplication.runningApplications(withBundleIdentifier: ToolConstants.neoHostBundleIdentifier)
             .filter { !$0.isTerminated }
-        let snapshots = applications.map {
-            RunningApplication(processIdentifier: $0.processIdentifier, bundleURL: $0.bundleURL, bundleIdentifier: $0.bundleIdentifier)
-        }
-        let directory = RendererRegistration.directoryURL
-        try await waitForPreviousRendererOwners(at: applicationURL, applications: snapshots, registration: { application in
-            let data: Data
-            do { data = try Data(contentsOf: directory.appendingPathComponent("\(application.processIdentifier).json")) }
-            catch CocoaError.fileReadNoSuchFile { return nil }
-            return try JSONDecoder().decode(RendererRegistration.self, from: data)
-        }, ownerIsAbsent: { owner in
+        try await waitForPreviousRendererOwners(at: applicationURL, applications: applications.map { RunningApplication($0) },
+            registration: RendererRegistration.read, ownerIsAbsent: { owner in
             if let application = NSRunningApplication(processIdentifier: owner.processIdentifier) {
                 if application.isTerminated { return true }
                 guard let launchDate = application.launchDate else { return false }
@@ -412,18 +412,16 @@ package struct WorkspaceClient: Sendable {
     }
 
     @MainActor package static func waitForPreviousRendererOwners(at applicationURL: URL, applications: [RunningApplication],
-        registration: (RunningApplication) throws -> RendererRegistration?,
+        registration: @escaping @Sendable (RunningApplication) throws -> RendererRegistration?,
         ownerIsAbsent: (RendererOwnerIdentity) -> Bool,
         waitForTermination: (RunningApplication) async throws -> Void) async throws {
-        for application in applications where application.bundleIdentifier == ToolConstants.neoHostBundleIdentifier
-            && application.bundleURL.map(normalized) == normalized(applicationURL) {
+        for application in applications where application.bundleIdentifier == ToolConstants.neoHostBundleIdentifier {
             try Task.checkCancellation()
-            guard let record = try registration(application) else { continue }
-            guard record.processIdentifier == application.processIdentifier,
-                  normalized(URL(fileURLWithPath: record.applicationPath)) == normalized(applicationURL) else {
-                throw HostOperationError.configuration("renderer-registration", "The renderer registration does not match its running application.")
+            let record = try await performBlockingIO {
+                try RendererRegistration.validated(for: application, at: applicationURL, read: registration)
             }
-            guard let pid = record.ownerProcessIdentifier, let launchDate = record.ownerLaunchDate,
+            try Task.checkCancellation()
+            guard let record, let pid = record.ownerProcessIdentifier, let launchDate = record.ownerLaunchDate,
                   ownerIsAbsent(RendererOwnerIdentity(processIdentifier: pid, launchDate: launchDate)) else { continue }
             try await waitForTermination(application)
         }
@@ -444,13 +442,7 @@ package struct WorkspaceClient: Sendable {
     ) -> [RunningApplication] {
         NSRunningApplication.runningApplications(
             withBundleIdentifier: bundleIdentifier
-        ).filter { !$0.isTerminated }.map {
-            RunningApplication(
-                processIdentifier: $0.processIdentifier,
-                bundleURL: $0.bundleURL,
-                bundleIdentifier: $0.bundleIdentifier
-            )
-        }
+        ).filter { !$0.isTerminated }.map { RunningApplication($0) }
     }
 
     @MainActor private static func terminateApplications(
@@ -460,7 +452,7 @@ package struct WorkspaceClient: Sendable {
         excluding: (NSRunningApplication) -> Bool = { _ in false },
         requestTermination: ((NSRunningApplication) throws -> Bool)? = nil
     ) async throws -> Int {
-        let expected = Set(identity.expectedURLs.map(normalized))
+        let expected = try await performBlockingIO { Set(identity.expectedURLs.map(resolvedApplicationURL)) }
         let clock = ContinuousClock()
         let deadline = timeoutInterval.map { clock.now.advanced(by: .seconds($0)) }
         var terminatedCount = 0
@@ -475,28 +467,32 @@ package struct WorkspaceClient: Sendable {
                 return terminatedCount
             }
 
-            for application in applications {
-                guard application.bundleIdentifier == identity.bundleIdentifier else {
-                    throw HostOperationError.configuration(
-                        "\(identity.errorIdentifier)-identity",
-                        "refusing to terminate \(identity.displayName) pid \(application.processIdentifier) because its bundle identifier is \(application.bundleIdentifier ?? "unknown")"
-                    )
-                }
-                guard let bundleURL = application.bundleURL else {
-                    throw HostOperationError.configuration(
-                        "\(identity.errorIdentifier)-identity",
-                        "refusing to terminate \(identity.displayName) pid \(application.processIdentifier) because it has no bundle URL"
-                    )
-                }
-                let observed = normalized(bundleURL)
-                guard expected.contains(observed) else {
-                    let allowedPaths = expected.map(\.path).sorted().joined(separator: ", ")
-                    throw HostOperationError.configuration(
-                        "\(identity.errorIdentifier)-substitution",
-                        "refusing to terminate \(identity.displayName) pid \(application.processIdentifier) from \(observed.path); expected one of: \(allowedPaths)"
-                    )
+            let targets = applications.map { RunningApplication($0) }
+            try await performBlockingIO {
+                for application in targets {
+                    guard application.bundleIdentifier == identity.bundleIdentifier else {
+                        throw HostOperationError.configuration(
+                            "\(identity.errorIdentifier)-identity",
+                            "refusing to terminate \(identity.displayName) pid \(application.processIdentifier) because its bundle identifier is \(application.bundleIdentifier ?? "unknown")"
+                        )
+                    }
+                    guard let bundleURL = application.bundleURL else {
+                        throw HostOperationError.configuration(
+                            "\(identity.errorIdentifier)-identity",
+                            "refusing to terminate \(identity.displayName) pid \(application.processIdentifier) because it has no bundle URL"
+                        )
+                    }
+                    let observed = resolvedApplicationURL(bundleURL)
+                    guard expected.contains(observed) else {
+                        let allowedPaths = expected.map(\.path).sorted().joined(separator: ", ")
+                        throw HostOperationError.configuration(
+                            "\(identity.errorIdentifier)-substitution",
+                            "refusing to terminate \(identity.displayName) pid \(application.processIdentifier) from \(observed.path); expected one of: \(allowedPaths)"
+                        )
+                    }
                 }
             }
+            try Task.checkCancellation()
 
             for application in applications {
                 let remainingTimeout: TimeInterval?
@@ -530,7 +526,17 @@ package struct WorkspaceClient: Sendable {
         }
     }
 
-    @MainActor package static func makeNeoHostStartupDirectory() throws -> URL {
+    @MainActor static func withStartupResult<Value>(_ launch: @MainActor (URL) async throws -> Value) async throws -> Value {
+        let directory = try await performBlockingIO { try makeNeoHostStartupDirectory() }
+        defer {
+            do { try await performBlockingIO { try FileManager.default.removeItem(at: directory) } }
+            catch { hostLog("Could not remove the simulator startup directory: \(error.localizedDescription)") }
+        }
+        try Task.checkCancellation()
+        return try await launch(directory.appendingPathComponent("result", isDirectory: false))
+    }
+
+    private static func makeNeoHostStartupDirectory() throws -> URL {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(
             "\(ToolConstants.name)-startup-\(UUID().uuidString)",
             isDirectory: true
@@ -573,22 +579,14 @@ package struct WorkspaceClient: Sendable {
         timeoutSeconds: Int? = nil,
         isTerminated: () -> Bool
     ) async throws {
-        enum Event { case checkResult, processExited }
-
-        let descriptor = open(resultURL.deletingLastPathComponent().path, O_EVTONLY)
-        guard descriptor >= 0 else {
-            throw HostOperationError.io("neo-host-startup-result", "Could not observe the NeoSimulator startup result: \(String(cString: strerror(errno)))")
-        }
-        let (events, continuation) = AsyncThrowingStream<Event, any Error>.makeStream(bufferingPolicy: .bufferingNewest(1))
-        let files = DispatchSource.makeFileSystemObjectSource(fileDescriptor: descriptor,
-            eventMask: [.write, .rename, .delete], queue: .main)
-        files.setEventHandler { continuation.yield(.checkResult) }
-        files.setRegistrationHandler { continuation.yield(.checkResult) }
-        files.setCancelHandler { close(descriptor) }
-        files.activate()
+        try Task.checkCancellation()
+        let (events, continuation) = AsyncThrowingStream<Void, any Error>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        // Install the exit source before suspending to open the directory. The child can exit during that call.
+        var exited = false
         let process = processIdentifier.map { DispatchSource.makeProcessSource(identifier: $0, eventMask: .exit, queue: .main) }
         process?.setEventHandler {
-            continuation.yield(.processExited)
+            MainActor.assumeIsolated { exited = true }
+            continuation.yield(())
             continuation.finish()
         }
         process?.activate()
@@ -599,42 +597,79 @@ package struct WorkspaceClient: Sendable {
                     "neo-host-startup-timeout", "NeoSimulator did not finish startup within \(seconds) seconds"))
             }
         }
-        defer { files.cancel(); process?.cancel(); timeout?.cancel(); continuation.finish() }
-        continuation.yield(.checkResult)
-        for try await event in events {
+        defer { process?.cancel(); timeout?.cancel(); continuation.finish() }
+        func accept(_ result: RendererStartupResult) throws {
             try Task.checkCancellation()
-            if FileManager.default.fileExists(atPath: resultURL.path) {
-                let data: Data
-                do { data = try Data(contentsOf: resultURL) }
-                catch {
-                    throw HostOperationError.io("neo-host-startup-result",
-                        "could not read the NeoSimulator startup result: \(error.localizedDescription)")
+            switch result {
+            case .failed(let message, let recovery):
+                throw HostOperationError(category: .temporary, identifier: "neo-host-startup", message: message,
+                    failureReason: message, recoverySuggestion: recovery)
+            case .ready:
+                guard !exited, !isTerminated() else {
+                    throw HostOperationError.temporary("neo-host-startup", "NeoSimulator exited during startup")
                 }
-                let result: RendererStartupResult
-                do { result = try JSONDecoder().decode(RendererStartupResult.self, from: data) }
-                catch {
-                    throw HostOperationError.configuration("neo-host-startup-result", "NeoSimulator wrote an invalid startup result")
-                }
-                switch result {
-                case .failed(let message, let recovery):
-                    throw HostOperationError(category: .temporary, identifier: "neo-host-startup", message: message,
-                                   failureReason: message, recoverySuggestion: recovery)
-                case .ready:
-                    guard event != .processExited, !isTerminated() else {
-                        throw HostOperationError.temporary("neo-host-startup", "NeoSimulator exited during startup")
-                    }
-                    return
-                }
-            }
-            guard event != .processExited, !isTerminated() else {
-                throw HostOperationError.temporary("neo-host-startup", "NeoSimulator exited before startup completed")
             }
         }
-        try Task.checkCancellation()
+
+        enum InitialRead: Sendable { case result(RendererStartupResult), watch(Int32) }
+        let initial = try await performBlockingIO {
+            if let result = try readStartupResult(at: resultURL) { return InitialRead.result(result) }
+            let descriptor = open(resultURL.deletingLastPathComponent().path, O_EVTONLY)
+            guard descriptor >= 0 else {
+                throw HostOperationError.io("neo-host-startup-result",
+                    "Could not observe the NeoSimulator startup result: \(String(cString: strerror(errno)))")
+            }
+            return .watch(descriptor)
+        }
+        switch initial {
+        case .result(let result): return try accept(result)
+        case .watch(let descriptor):
+            let files = DispatchSource.makeFileSystemObjectSource(fileDescriptor: descriptor,
+                eventMask: [.write, .rename, .delete], queue: .main)
+            files.setEventHandler { continuation.yield(()) }
+            // Registration covers a write between the first read and activation.
+            files.setRegistrationHandler { continuation.yield(()) }
+            files.setCancelHandler { close(descriptor) }
+            files.activate()
+            defer { files.cancel() }
+            for try await _ in events {
+                try Task.checkCancellation()
+                // Only a read begun after exit can establish that the child left no failure message.
+                if !exited { exited = isTerminated() }
+                let finalRead = exited
+                if let result = try await performBlockingIO({ try readStartupResult(at: resultURL) }) {
+                    return try accept(result)
+                }
+                if finalRead {
+                    throw HostOperationError.temporary("neo-host-startup", "NeoSimulator exited before startup completed")
+                }
+            }
+            try Task.checkCancellation()
+        }
     }
 
-    @MainActor private static func normalized(_ url: URL) -> URL {
-        url.resolvingSymlinksInPath().standardizedFileURL
+    private static func readStartupResult(at url: URL) throws -> RendererStartupResult? {
+        let data: Data
+        do { data = try Data(contentsOf: url) }
+        catch CocoaError.fileReadNoSuchFile { return nil }
+        catch {
+            throw HostOperationError.io("neo-host-startup-result",
+                "could not read the NeoSimulator startup result: \(error.localizedDescription)")
+        }
+        do { return try JSONDecoder().decode(RendererStartupResult.self, from: data) }
+        catch {
+            throw HostOperationError.configuration("neo-host-startup-result", "NeoSimulator wrote an invalid startup result")
+        }
+    }
+
+    static func sameApplication(_ lhs: URL, _ rhs: URL) -> Bool {
+        lhs.path == rhs.path || resolvedApplicationURL(lhs) == resolvedApplicationURL(rhs)
+    }
+
+    /// An application URL can come from LaunchServices or a path argument. Only the former
+    /// reliably includes the trailing slash of a directory.
+    static func resolvedApplicationURL(_ url: URL) -> URL {
+        URL(fileURLWithPath: url.resolvingSymlinksInPath().standardizedFileURL.path, isDirectory: true)
     }
 }
 

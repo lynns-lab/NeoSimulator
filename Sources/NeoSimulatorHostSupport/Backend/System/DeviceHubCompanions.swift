@@ -10,20 +10,20 @@ import Synchronization
 package final class DeviceHubCompanions {
     private struct Companion {
         let process: Process
+        let termination: Task<Void, Never>
         var application: NSRunningApplication?
     }
 
     package typealias ObserveExit = @MainActor (pid_t, @escaping @MainActor () -> Void) -> () -> Void
     private let observeExit: ObserveExit
     private let runningDeviceHubs: @MainActor () -> [pid_t]
-    private var deviceHubObservations: [URL: (pid: pid_t, cancel: () -> Void)] = [:]
+    private var deviceHubObservations: [String: (pid: pid_t, cancel: () -> Void)] = [:]
     package var onDeviceHubExit: ((URL) -> Void)?
 
     nonisolated private let owner = Mutex<RendererOwnerIdentity?>(nil)
     private var companions: [URL: Companion] = [:]
     private var launches: [URL: Task<Void, any Error>] = [:]
     private var workspaceObservers: [any NSObjectProtocol] = []
-    private var enabled = false
     private let rendererURL: URL
     private var requestObserver: (any NSObjectProtocol)?
     package var onOpenDeviceHub: ((URL, URL?) -> Void)?
@@ -43,12 +43,13 @@ package final class DeviceHubCompanions {
             }
     }
 
-    package func observeDeviceHub(processIdentifier: pid_t, xcodeURL: URL) {
-        let xcode = xcodeURL.standardizedFileURL.resolvingSymlinksInPath()
-        deviceHubObservations.removeValue(forKey: xcode)?.cancel()
+    /// The installation inspector supplies the resolved application URL.
+    package func observeDeviceHub(processIdentifier: pid_t, xcodeURL xcode: URL) {
+        let path = xcode.path
+        deviceHubObservations.removeValue(forKey: path)?.cancel()
         let cancel = observeExit(processIdentifier) { [weak self] in
-            guard let self, self.deviceHubObservations[xcode]?.pid == processIdentifier else { return }
-            self.deviceHubObservations.removeValue(forKey: xcode)?.cancel()
+            guard let self, self.deviceHubObservations[path]?.pid == processIdentifier else { return }
+            self.deviceHubObservations.removeValue(forKey: path)?.cancel()
             guard self.deviceHubObservations.isEmpty else { return }
             if let remaining = self.runningDeviceHubs().first(where: { $0 != processIdentifier }) {
                 self.observeDeviceHub(processIdentifier: remaining, xcodeURL: xcode)
@@ -56,7 +57,7 @@ package final class DeviceHubCompanions {
                 self.onDeviceHubExit?(xcode)
             }
         }
-        deviceHubObservations[xcode] = (processIdentifier, cancel)
+        deviceHubObservations[path] = (processIdentifier, cancel)
     }
 
     private static func observeProcessExit(of processIdentifier: pid_t, exited: @escaping @MainActor () -> Void) -> ()
@@ -98,7 +99,8 @@ package final class DeviceHubCompanions {
     package func start(xcodeURL: URL) async throws {
         let identity = try RendererOwnerIdentity.current()
         owner.withLock { $0 = identity }
-        if requestObserver == nil {
+        let wasEnabled = requestObserver != nil
+        if !wasEnabled {
             requestObserver = DistributedNotificationCenter.default().addObserver(
                 forName: Self.requestNotification, object: Self.token(for: identity), queue: .main
             ) { [weak self] notification in
@@ -114,10 +116,9 @@ package final class DeviceHubCompanions {
                 }
             }
         }
-        let wasEnabled = enabled
-        enabled = true
-        do { try await prepare(xcodeURL: xcodeURL).value } catch let startupError {
-            if !wasEnabled {
+        let observer = requestObserver
+        do { try await prepare(xcodeURL: xcodeURL) } catch let startupError {
+            if !wasEnabled, requestObserver === observer {
                 do { try await stop() } catch let cleanupError {
                     throw HostOperationError.temporary(
                         "device-hub-startup-cleanup",
@@ -127,6 +128,7 @@ package final class DeviceHubCompanions {
             }
             throw startupError
         }
+        guard requestObserver === observer else { throw CancellationError() }
         if workspaceObservers.isEmpty {
             for name in [NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didActivateApplicationNotification] {
                 workspaceObservers.append(
@@ -138,24 +140,13 @@ package final class DeviceHubCompanions {
                             application.bundleIdentifier == ToolConstants.xcodeBundleIdentifier,
                             let url = application.bundleURL
                         else { return }
-                        MainActor.assumeIsolated {
-                            guard let self, self.enabled else { return }
-                            let hub = url.appendingPathComponent(ToolConstants.deviceHubPath)
-                            guard FileManager.default.fileExists(atPath: hub.path) else { return }
-                            let task = self.prepare(xcodeURL: url)
-                            Task { do { try await task.value } catch { self.onError?(error) } }
-                        }
+                        Task { @MainActor in await self?.prepareIfInstalled(xcodeURL: url) }
                     })
             }
         }
-        for xcode in NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.dt.Xcode") {
-            if let url = xcode.bundleURL {
-                let hub = url.appendingPathComponent(ToolConstants.deviceHubPath)
-                if FileManager.default.fileExists(atPath: hub.path) {
-                    let task = prepare(xcodeURL: url)
-                    do { try await task.value } catch { onError?(error) }
-                }
-            }
+        for xcode in NSRunningApplication.runningApplications(withBundleIdentifier: ToolConstants.xcodeBundleIdentifier) {
+            if let url = xcode.bundleURL, url.path != xcodeURL.path { await prepareIfInstalled(xcodeURL: url) }
+            guard requestObserver === observer else { throw CancellationError() }
         }
     }
 
@@ -167,7 +158,6 @@ package final class DeviceHubCompanions {
 
     /// Ends bridge ownership while continuing to observe Device Hub's normal UI.
     package func releaseBridges() async throws {
-        enabled = false
         for observer in workspaceObservers { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
         workspaceObservers = []
         if let requestObserver { DistributedNotificationCenter.default().removeObserver(requestObserver) }
@@ -184,13 +174,27 @@ package final class DeviceHubCompanions {
         if let failure { throw failure }
     }
 
-    private func prepare(xcodeURL: URL) -> Task<Void, any Error> {
-        let xcode = xcodeURL.standardizedFileURL.resolvingSymlinksInPath()
-        let applicationURL = xcode.appendingPathComponent(ToolConstants.deviceHubPath)
-        if let task = launches[xcode] { return task }
-        if let companion = companions[xcode], companion.process.isRunning, companion.application != nil {
-            return Task {}
+    private func prepareIfInstalled(xcodeURL: URL) async {
+        do { try await prepare(xcodeURL: xcodeURL, ifInstalled: true) }
+        catch is CancellationError {}
+        catch { onError?(error) }
+    }
+
+    private func prepare(xcodeURL: URL, ifInstalled: Bool = false) async throws {
+        guard let observer = requestObserver else { throw CancellationError() }
+        let location = try await performBlockingIO { () -> URL? in
+            let xcode = WorkspaceClient.resolvedApplicationURL(xcodeURL)
+            if ifInstalled {
+                let hub = xcode.appendingPathComponent(ToolConstants.deviceHubPath, isDirectory: true)
+                guard FileManager.default.fileExists(atPath: hub.path) else { return nil }
+            }
+            return xcode
         }
+        // A handoff may have withdrawn this request while the directory was being resolved.
+        guard requestObserver === observer else { throw CancellationError() }
+        guard let xcode = location else { return }
+        if let task = launches[xcode] { return try await task.value }
+        if let companion = companions[xcode], companion.process.isRunning, companion.application != nil { return }
 
         let task = Task { [self] in
             defer { launches.removeValue(forKey: xcode) }
@@ -198,75 +202,88 @@ package final class DeviceHubCompanions {
                 try await terminate(previous, xcodeURL: xcode)
                 companions.removeValue(forKey: xcode)
             }
-            try CodeSignatureValidator.live.validateAppleApplication(
-                applicationURL, ToolConstants.deviceHubBundleIdentifier)
-            let startupDirectory = try WorkspaceClient.makeNeoHostStartupDirectory()
-            defer { try? FileManager.default.removeItem(at: startupDirectory) }
-            let resultURL = startupDirectory.appendingPathComponent("result")
-            let process = Process()
-            process.executableURL = executableURL
-            process.arguments =
-                WorkspaceClient.rendererLaunchArguments(
-                    owner: try RendererOwnerIdentity.current(),
-                    startupResultURL: resultURL, xcodeURL: xcode, deviceIdentifier: nil) + ["--device-hub-proxy"]
-            process.standardInput = FileHandle.nullDevice
-            process.standardOutput = FileHandle.nullDevice
-            process.standardError = FileHandle.standardError
-            process.terminationHandler = { [weak self] process in
-                Task { @MainActor in
-                    guard let self, let companion = self.companions[xcode],
-                        companion.process.processIdentifier == process.processIdentifier
-                    else {
-                        return
+            try await launchBridge(for: xcode)
+        }
+        launches[xcode] = task
+        try await task.value
+    }
+
+    private func launchBridge(for xcode: URL) async throws {
+        let applicationURL = xcode.appendingPathComponent(ToolConstants.deviceHubPath, isDirectory: true)
+        let executableURL = rendererURL.appendingPathComponent("Contents/MacOS/NeoSimulatorRenderer", isDirectory: false)
+        do {
+            let process = try await WorkspaceClient.withStartupResult { resultURL in
+                let owner = try RendererOwnerIdentity.current()
+                let (exits, exit) = AsyncStream<Process>.makeStream()
+                let process = try await performBlockingIO {
+                    try CodeSignatureValidator.live.validateAppleApplication(applicationURL, ToolConstants.deviceHubBundleIdentifier)
+                    let process = Process()
+                    process.executableURL = executableURL
+                    process.arguments = WorkspaceClient.rendererLaunchArguments(
+                        owner: owner, startupResultURL: resultURL, xcodeURL: xcode, deviceIdentifier: nil) + ["--device-hub-proxy"]
+                    process.standardInput = FileHandle.nullDevice
+                    process.standardOutput = FileHandle.nullDevice
+                    process.standardError = FileHandle.standardError
+                    process.terminationHandler = { process in
+                        exit.yield(process)
+                        exit.finish()
                     }
-                    self.companions.removeValue(forKey: xcode)
-                    guard self.enabled, companion.application != nil, self.launches[xcode] == nil else { return }
-                    let task = self.prepare(xcodeURL: xcode)
-                    Task { do { try await task.value } catch { self.onError?(error) } }
+                    try process.run()
+                    return process
                 }
-            }
-            try process.run()
-            companions[xcode] = Companion(process: process)
-            do {
+                // The child may have exited before run() returned. Use the same notification
+                // for replacement and teardown instead of polling another thread's run loop.
+                let termination = Task { [weak self] in
+                    for await child in exits { await self?.bridgeExited(child, for: xcode) }
+                }
+                companions[xcode] = Companion(process: process, termination: termination)
                 try await WorkspaceClient.waitForNeoHostStartup(
                     resultURL: resultURL, processIdentifier: process.processIdentifier, timeoutSeconds: 10,
                     isTerminated: { !process.isRunning })
-                guard let application = NSRunningApplication(processIdentifier: process.processIdentifier),
-                    application.bundleIdentifier == ToolConstants.deviceHubBundleIdentifier,
-                    application.bundleURL?.standardizedFileURL.resolvingSymlinksInPath() == applicationURL,
-                    application.executableURL?.standardizedFileURL == executableURL.standardizedFileURL
-                else {
-                    throw HostOperationError.configuration(
-                        "device-hub-proxy-identity",
-                        "The simulator display bridge did not register with LaunchServices.")
-                }
-                companions[xcode]?.application = application
-            } catch let error {
-                let companion = companions[xcode] ?? Companion(process: process)
-                try await WorkspaceClient.finishFailedNeoHostLaunch(error, processIdentifier: process.processIdentifier)
-                {
-                    try await self.terminate(companion, xcodeURL: xcode)
-                    self.companions.removeValue(forKey: xcode)
-                }
+                return process
+            }
+            guard let application = NSRunningApplication(processIdentifier: process.processIdentifier),
+                application.bundleIdentifier == ToolConstants.deviceHubBundleIdentifier,
+                let bundle = application.bundleURL, let executable = application.executableURL,
+                try await performBlockingIO({
+                    WorkspaceClient.resolvedApplicationURL(bundle) == applicationURL
+                        && executable.standardizedFileURL == executableURL.standardizedFileURL
+                }), process.isRunning, !application.isTerminated
+            else {
+                throw HostOperationError.configuration(
+                    "device-hub-proxy-identity",
+                    "The simulator display bridge did not register with LaunchServices.")
+            }
+            companions[xcode]?.application = application
+        } catch {
+            guard let companion = companions[xcode] else { throw error }
+            try await WorkspaceClient.finishFailedNeoHostLaunch(error, processIdentifier: companion.process.processIdentifier) {
+                try await self.terminate(companion, xcodeURL: xcode)
+                self.companions.removeValue(forKey: xcode)
             }
         }
-        launches[xcode] = task
-        return task
     }
 
-    private var executableURL: URL { rendererURL.appendingPathComponent("Contents/MacOS/NeoSimulatorRenderer") }
+    private func bridgeExited(_ process: Process, for xcode: URL) async {
+        guard let companion = companions[xcode], companion.process === process else { return }
+        companions.removeValue(forKey: xcode)
+        guard requestObserver != nil, companion.application != nil, launches[xcode] == nil else { return }
+        do { try await prepare(xcodeURL: xcode) }
+        catch is CancellationError {}
+        catch { onError?(error) }
+    }
 
     private func terminate(_ companion: Companion, xcodeURL: URL) async throws {
         let process = companion.process
         if let application = companion.application {
             try await WorkspaceClient.terminateDeviceHubCompanion(
-                application, at: xcodeURL.appendingPathComponent(ToolConstants.deviceHubPath))
+                application, at: xcodeURL.appendingPathComponent(ToolConstants.deviceHubPath, isDirectory: true))
         } else if process.isRunning, kill(process.processIdentifier, SIGKILL) != 0, errno != ESRCH {
             throw HostOperationError.io(
                 "device-hub-proxy-stop",
                 "Could not stop the simulator display bridge: \(String(cString: strerror(errno)))")
         }
-        try await performBlockingIO { process.waitUntilExit() }
+        await companion.termination.value
     }
 
     isolated deinit {

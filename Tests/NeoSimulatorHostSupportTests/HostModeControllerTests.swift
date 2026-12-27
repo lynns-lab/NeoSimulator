@@ -272,17 +272,23 @@ struct HostModeControllerTests {
         }
     }
 
-    @Test func anExitedRendererRetainsItsStartupFailureAndRecovery() async throws {
+    @Test(arguments: [false, true])
+    func anExitedRendererRetainsItsStartupFailureAndRecovery(writesOnExit: Bool) async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
         let result = directory.appendingPathComponent("result")
         let reason = "Device Hub is running or launched during startup; close it before opening NeoSimulator"
         let recovery = "Close the other display app, then choose View Screen again."
-        try JSONEncoder().encode(RendererStartupResult.failed(message: reason, recoverySuggestion: recovery))
-            .write(to: result, options: .atomic)
+        let failure = try JSONEncoder().encode(RendererStartupResult.failed(message: reason, recoverySuggestion: recovery))
+        if !writesOnExit { try failure.write(to: result, options: .atomic) }
         do {
-            try await WorkspaceClient.waitForNeoHostStartup(resultURL: result, isTerminated: { true })
+            try await WorkspaceClient.waitForNeoHostStartup(resultURL: result, isTerminated: {
+                if writesOnExit {
+                    do { try failure.write(to: result, options: .atomic) } catch { Issue.record(error) }
+                }
+                return true
+            })
             Issue.record("An exited renderer reported successful startup")
         } catch {
             let failure = SimulatorHostFailure(error)
@@ -305,6 +311,29 @@ struct HostModeControllerTests {
             #expect(error.identifier == "neo-host-startup")
             #expect(error.message == "NeoSimulator exited during startup")
         }
+    }
+
+    @Test(.timeLimit(.minutes(1))) func cancelledStartupRemovesItsDirectoryBeforeTheCallerRetries() async throws {
+        let (results, started) = AsyncStream<URL>.makeStream()
+        let launch = Task {
+            defer { started.finish() }
+            try await WorkspaceClient.withStartupResult { url in
+                started.yield(url)
+                try await WorkspaceClient.waitForNeoHostStartup(resultURL: url, isTerminated: { false })
+            }
+        }
+        var iterator = results.makeAsyncIterator()
+        let first = try #require(await iterator.next())
+        launch.cancel()
+        await #expect(throws: CancellationError.self) { try await launch.value }
+        #expect(!FileManager.default.fileExists(atPath: first.deletingLastPathComponent().path))
+
+        let directory = try await WorkspaceClient.withStartupResult { url in
+            try JSONEncoder().encode(RendererStartupResult.ready).write(to: url, options: .atomic)
+            try await WorkspaceClient.waitForNeoHostStartup(resultURL: url, isTerminated: { false })
+            return url.deletingLastPathComponent()
+        }
+        #expect(!FileManager.default.fileExists(atPath: directory.path))
     }
 
     @Test(.timeLimit(.minutes(1))) func startupWaitAcceptsAReadyResultAfterTenSeconds() async throws {
@@ -370,8 +399,8 @@ struct HostModeControllerTests {
         let rendererURL = URL(fileURLWithPath: "/Renderer.app")
         let launchDate = Date(timeIntervalSinceReferenceDate: 123456.125)
         let applications = (1...5).map {
-            RunningApplication(processIdentifier: Int32($0), bundleURL: $0 == 5 ? URL(fileURLWithPath: "/Other.app") : rendererURL,
-                               bundleIdentifier: ToolConstants.neoHostBundleIdentifier)
+            let url = URL(fileURLWithPath: $0 == 5 ? "/Other.app" : rendererURL.path, isDirectory: $0 == 4)
+            return RunningApplication(processIdentifier: Int32($0), bundleURL: url, bundleIdentifier: ToolConstants.neoHostBundleIdentifier)
         }
         var waiting: CheckedContinuation<Void, Never>?
         var cleanup: CheckedContinuation<Void, Never>?
@@ -380,6 +409,7 @@ struct HostModeControllerTests {
         let operation = Task {
             try await WorkspaceClient.waitForPreviousRendererOwners(at: rendererURL, applications: applications,
                 registration: { application in
+                    #expect(!Thread.isMainThread)
                     #expect(application.processIdentifier != 5)
                     let pid = application.processIdentifier
                     return RendererRegistration(processIdentifier: pid, applicationPath: rendererURL.path, xcodePath: "/Xcode.app",
@@ -1339,8 +1369,9 @@ struct HostModeControllerTests {
                 return { cancelled.insert(pid) }
             }, runningDeviceHubs: { [] })
         companions.onDeviceHubExit = { recovered.append($0) }
-        companions.observeDeviceHub(processIdentifier: 41, xcodeURL: xcode)
+        companions.observeDeviceHub(processIdentifier: 41, xcodeURL: URL(filePath: xcode.path, directoryHint: .isDirectory))
         companions.observeDeviceHub(processIdentifier: 42, xcodeURL: xcode)
+        #expect(cancelled == [41])
         exits[41]?()
         #expect(recovered.isEmpty && cancelled == [41])
         if stopping { try await companions.stop() }

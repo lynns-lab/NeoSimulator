@@ -73,6 +73,29 @@ package struct RendererRegistration: Codable, Sendable {
         self.ownerLaunchDate = ownerLaunchDate
     }
 
+    var xcodeURL: URL { URL(filePath: xcodePath, directoryHint: .isDirectory) }
+
+    static func read(for application: RunningApplication) throws -> Self? {
+        let url = directoryURL.appendingPathComponent("\(application.processIdentifier).json", isDirectory: false)
+        let data: Data
+        do { data = try Data(contentsOf: url) }
+        catch CocoaError.fileReadNoSuchFile { return nil }
+        return try JSONDecoder().decode(Self.self, from: data)
+    }
+
+    static func validated(
+        for application: RunningApplication, at applicationURL: URL,
+        read: (RunningApplication) throws -> Self? = Self.read
+    ) throws -> Self? {
+        guard let bundle = application.bundleURL, WorkspaceClient.sameApplication(bundle, applicationURL),
+              let record = try read(application) else { return nil }
+        guard record.processIdentifier == application.processIdentifier,
+              WorkspaceClient.sameApplication(URL(filePath: record.applicationPath, directoryHint: .isDirectory), applicationURL) else {
+            throw HostOperationError.configuration("renderer-registration", "The renderer registration does not match its running application.")
+        }
+        return record
+    }
+
     package func isOwned(by owner: RendererOwnerIdentity) -> Bool {
         ownerProcessIdentifier == owner.processIdentifier && ownerLaunchDate == owner.launchDate
     }
@@ -412,11 +435,11 @@ package actor SimulatorHostController {
                 return
             }
             try await self.ensureNeoSession(xcodeURL: xcode.applicationURL)
-            if let renderer = try await self.registeredRenderers().first(where: { self.sameURL(URL(fileURLWithPath: $0.xcodePath), xcode.applicationURL) }) {
+            if let renderer = try await self.registeredRenderers(for: xcode.applicationURL).first {
                 self.send("activate", to: renderer)
             } else {
                 try await self.launchNeoHost(xcodeURL: xcode.applicationURL)
-                if let renderer = try await self.registeredRenderers().first(where: { self.sameURL(URL(fileURLWithPath: $0.xcodePath), xcode.applicationURL) }) {
+                if let renderer = try await self.registeredRenderers(for: xcode.applicationURL).first {
                     self.send("show-browser", to: renderer)
                 }
             }
@@ -520,10 +543,10 @@ package actor SimulatorHostController {
             let renderers = try await self.registeredRenderers()
             let owner = renderers.first { $0.deviceIdentifiers.contains(deviceID) }
             if self.preferredHost == .neo, hosting, let owner,
-               xcodeURL.map({ self.sameURL($0, URL(fileURLWithPath: owner.xcodePath)) }) ?? true {
+               xcodeURL.map({ WorkspaceClient.sameApplication($0, owner.xcodeURL) }) ?? true {
                 return {
                     try await Self.openRendererDevice(deviceID, in: owner, bootIfNeeded: bootIfNeeded, launchesRenderer: false) {
-                        try await self.present(deviceID, xcodeURL: URL(fileURLWithPath: owner.xcodePath), purpose: purpose)
+                        try await self.present(deviceID, xcodeURL: owner.xcodeURL, purpose: purpose)
                     }
                 }
             }
@@ -603,17 +626,21 @@ package actor SimulatorHostController {
     private func prepareRendererDevice(_ deviceID: DeviceInventoryID, xcode: XcodeInstallation, bootIfNeeded: Bool,
                                        purpose: SimulatorPresentationContext.Purpose,
                                        startingRenderer: Bool) async throws -> (@Sendable () async throws -> Void)? {
-        let launchesRenderer = try await !registeredRenderers().contains(where: { sameURL(URL(fileURLWithPath: $0.xcodePath), xcode.applicationURL) })
+        let existing = try await registeredRenderers(for: xcode.applicationURL).first
         try Task.checkCancellation()
-        if launchesRenderer {
+        let target: RendererRegistration
+        if let existing {
+            target = existing
+        } else {
             guard startingRenderer else { return nil }
             try await launchNeoHost(xcodeURL: xcode.applicationURL)
-        }
-        guard let target = try await registeredRenderers().first(where: { sameURL(URL(fileURLWithPath: $0.xcodePath), xcode.applicationURL) }) else {
-            throw HostOperationError.temporary("renderer-startup", "The simulator display exited before opening the device.")
+            guard let launched = try await registeredRenderers(for: xcode.applicationURL).first else {
+                throw HostOperationError.temporary("renderer-startup", "The simulator display exited before opening the device.")
+            }
+            target = launched
         }
         return {
-            try await Self.openRendererDevice(deviceID, in: target, bootIfNeeded: bootIfNeeded, launchesRenderer: launchesRenderer) {
+            try await Self.openRendererDevice(deviceID, in: target, bootIfNeeded: bootIfNeeded, launchesRenderer: existing == nil) {
                 try await self.present(deviceID, xcodeURL: xcode.applicationURL, purpose: purpose)
             }
         }
@@ -693,7 +720,7 @@ package actor SimulatorHostController {
         let moved = try await moveOpenScreens(
             to: try await Self.readProcessConnections(), in: observedCatalog, owners: try await registeredRenderers()
         ) { connection in
-            let cached = catalogs.first { self.sameURL($0.xcode.applicationURL, connection.xcodeURL) }
+            let cached = catalogs.first { WorkspaceClient.sameApplication($0.xcode.applicationURL, connection.xcodeURL) }
             let xcode = if let cached { cached.xcode } else { try await self.resolveXcode(connection.xcodeURL) }
             let devices = try await Self.connectionCatalog(for: connection.deviceID, cachedDevices: cached?.devices) {
                 try await self.deviceCatalog(xcode: xcode)
@@ -706,7 +733,7 @@ package actor SimulatorHostController {
                 let owner = try await self.registeredRenderers().first(where: {
                     $0.deviceIdentifiers.contains(connection.deviceID)
                 }),
-                !self.sameURL(URL(fileURLWithPath: owner.xcodePath), xcode.applicationURL)
+                !WorkspaceClient.sameApplication(owner.xcodeURL, xcode.applicationURL)
             else { return }
             try await RendererDeviceRequestWaiter().release(connection.deviceID, from: owner)
             try await self.openRendererDevice(
@@ -734,7 +761,7 @@ package actor SimulatorHostController {
             isCancelled: { self.isCancelledScreenConnection($0) }
         ) { connection in
             guard let owner = owners.first(where: { $0.deviceIdentifiers.contains(connection.deviceID) }),
-                !self.sameURL(URL(fileURLWithPath: owner.xcodePath), connection.xcodeURL)
+                !WorkspaceClient.sameApplication(owner.xcodeURL, connection.xcodeURL)
             else { return }
             let request = self.makeScreenOpenRequest(for: connection.deviceID)
             try await self.screenOpen(request, processStartedAt: connection.event.startTime) {
@@ -771,28 +798,20 @@ package actor SimulatorHostController {
     }
 
     @concurrent
-    package func registeredRenderers() async throws -> [RendererRegistration] {
+    package func registeredRenderers(for xcodeURL: URL? = nil) async throws -> [RendererRegistration] {
         let workspace = await WorkspaceClient.live
-        let applications = (await workspace.runningNeoHosts()).filter {
-            $0.bundleURL.map({ sameURL($0, rendererApplicationURL) }) == true
-        }
+        let applications = await workspace.runningNeoHosts()
         guard !applications.isEmpty else { return [] }
-        let owner = try await RendererOwnerIdentity.current()
-        let directory = RendererRegistration.directoryURL
-        var registrations: [RendererRegistration] = []
-        for application in applications {
-            let url = directory.appendingPathComponent("\(application.processIdentifier).json")
-            let data: Data
-            do { data = try Data(contentsOf: url) }
-            catch CocoaError.fileReadNoSuchFile { continue }
-            let registration = try JSONDecoder().decode(RendererRegistration.self, from: data)
-            guard registration.processIdentifier == application.processIdentifier,
-                  sameURL(URL(fileURLWithPath: registration.applicationPath), rendererApplicationURL) else {
-                throw HostOperationError.configuration("renderer-registration", "The renderer registration does not match its running application.")
+        let registrations: [RendererRegistration] = try await performBlockingIO { [rendererApplicationURL] in
+            try applications.compactMap { application in
+                guard let registration = try RendererRegistration.validated(for: application, at: rendererApplicationURL) else { return nil }
+                if let xcodeURL, !WorkspaceClient.sameApplication(registration.xcodeURL, xcodeURL) { return nil }
+                return registration
             }
-            if registration.isOwned(by: owner) { registrations.append(registration) }
         }
-        return registrations
+        guard !registrations.isEmpty else { return [] }
+        let owner = try await RendererOwnerIdentity.current()
+        return registrations.filter { $0.isOwned(by: owner) }
     }
 
     private func send(_ action: String, to renderer: RendererRegistration) {
@@ -803,7 +822,6 @@ package actor SimulatorHostController {
         )
     }
 
-    nonisolated private func sameURL(_ lhs: URL, _ rhs: URL) -> Bool { lhs.resolvingSymlinksInPath().standardizedFileURL.path == rhs.resolvingSymlinksInPath().standardizedFileURL.path }
     nonisolated private func makeInspector() -> InstallationInspector {
         InstallationInspector(runner: reads, xcodes: XcodeInstallationInspector(reads: reads), rendererApplicationURL: rendererApplicationURL)
     }
@@ -852,7 +870,7 @@ package actor SimulatorHostController {
 
     private func resolvedXcodeURL(for deviceID: DeviceInventoryID) async throws -> URL {
         if let owner = try await registeredRenderers().first(where: { $0.deviceIdentifiers.contains(deviceID) }) {
-            return URL(fileURLWithPath: owner.xcodePath, isDirectory: true)
+            return owner.xcodeURL
         }
         return try await resolveDevice(deviceID: deviceID, preferredURL: nil).xcode.applicationURL
     }
@@ -861,7 +879,7 @@ package actor SimulatorHostController {
     package func settingsDevice(_ deviceID: DeviceInventoryID) async throws -> (SimulatorHostDevice, URL) {
         _ = try deviceID.simulatorAddress
         let owner = try await registeredRenderers().first { $0.deviceIdentifiers.contains(deviceID) }
-        let preferredURL = owner.map { URL(fileURLWithPath: $0.xcodePath) }
+        let preferredURL = owner?.xcodeURL
         let (xcode, device) = try await resolveDevice(deviceID: deviceID, preferredURL: preferredURL)
         return (device, xcode.applicationURL)
     }
@@ -869,7 +887,7 @@ package actor SimulatorHostController {
     package func deviceManagementContext(for original: SimulatorHostDevice, requiresRenderer: Bool) async throws -> DeviceManagementContext {
         let owner = try await registeredRenderers().first { $0.deviceIdentifiers.contains(original.inventoryID) }
         let candidates: [XcodeInstallation]
-        if let owner { candidates = [try await resolveXcode(URL(fileURLWithPath: owner.xcodePath))] }
+        if let owner { candidates = [try await resolveXcode(owner.xcodeURL)] }
         else { candidates = try await availableXcodes() }
         let selected = try await Self.managementDevice(for: original, xcodeURLs: candidates.map(\.applicationURL),
             readCatalog: { try await self.readManagementCatalog(xcodeURL: $0, deviceSet: $1) })
@@ -917,7 +935,7 @@ package actor SimulatorHostController {
         for candidate in candidates where seen.insert(candidate.applicationURL).inserted {
             do {
                 let devices: [SimulatorHostDevice]
-                if let known = catalogs.first(where: { sameURL($0.xcode.applicationURL, candidate.applicationURL) }) {
+                if let known = catalogs.first(where: { WorkspaceClient.sameApplication($0.xcode.applicationURL, candidate.applicationURL) }) {
                     devices = known.devices
                 } else {
                     devices = try await deviceCatalog(xcode: candidate)
