@@ -132,12 +132,10 @@ struct CaptureAndImportTests {
         let store = RecordingStore()
         store.onError = { _ in }
         func process(_ url: URL) -> Process {
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: "/bin/sh")
-            process.arguments = ["-c", "exit 1"]
-            return process
+            SimulatorHostTests.recorder(then: "while :; do sleep 0.05; done")
         }
-        _ = try await store.start(to: .file(destination), process: process, onFinished: {})
+        let recording = try await store.start(to: .file(destination), process: process, onFinished: {})
+        defer { recording.stop() }
         var secondProcessCreated = false
         await #expect(throws: (any Error).self) {
             _ = try await store.start(to: .file(alias.appendingPathComponent("movie.mov")), process: { url in
@@ -171,10 +169,7 @@ struct CaptureAndImportTests {
         var processes = 0
         func process(_ url: URL) -> Process {
             processes += 1
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: "/bin/sh")
-            process.arguments = ["-c", "exit 1"]
-            return process
+            return SimulatorHostTests.recorder(then: "while :; do sleep 0.05; done")
         }
         let destination = directory.appendingPathComponent("movie.mov")
         let first = Task.immediate { try await store.start(to: .file(destination), process: process, onFinished: {}) }
