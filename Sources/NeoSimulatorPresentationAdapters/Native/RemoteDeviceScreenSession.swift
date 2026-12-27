@@ -423,7 +423,7 @@ package final class RemoteDeviceScreenSession {
             do {
                 let described = if let reported { reported } else { try await readDisplay(device) }
                 guard let display = described else { return }
-                guard let resources = try RemoteDeviceChromeResources(
+                guard let resources = try await RemoteDeviceChromeResources.load(
                     display: display, productType: device.modelIdentifier)
                 else {
                     if reported != nil { self?.leaveUnframed(display) }
