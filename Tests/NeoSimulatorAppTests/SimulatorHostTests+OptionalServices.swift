@@ -431,9 +431,8 @@ extension SimulatorHostTests {
         }, activate: { _ in activations.value += 1 })
         source.readFailure = DeviceIOError.temporary("fixture-read", "CoreDevice did not answer.")
         activation.start()
-        try await wait { services.input.failure != nil }
+        try await wait { services.input.failure != nil && source.followers == 0 }
         #expect((services.input.failure as? DeviceIOError)?.identifier == "fixture-read")
-        #expect(source.followers == 0)
 
         source.readFailure = nil
         services.retryInput()
@@ -495,7 +494,8 @@ extension SimulatorHostTests {
             #expect(await transfer.ends(before: .now + .seconds(5)))
             transfer.cancel()
             await #expect(throws: CancellationError.self) { try await transfer.value }
-            #expect(isPending(services.pasteboard) && source.followers == 0)
+            try await wait { source.followers == 0 }
+            #expect(isPending(services.pasteboard))
         }
         let connected = RecordFixture()
         connected.connected = true
