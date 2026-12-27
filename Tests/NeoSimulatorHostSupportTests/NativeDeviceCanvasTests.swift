@@ -98,6 +98,14 @@ struct NativeDeviceCanvasTests {
         projection.update()
         #expect(presentation.viewport == viewport && presentation.pointScale == 2)
 
+        // The first layout needs the rendering surface even before DeviceKit reveals a panel.
+        hosting.isRenderingSurface = { $0 === recorder }
+        let initial = NativeCanvasPresentation()
+        let preparing = NativeCanvasProjection(hosting: hosting, presentation: initial, pointsPerInch: nil,
+                                              frameMargin: { 0 }, screenLayers: { _ in [inactive] })
+        preparing.update()
+        #expect(initial.surfaceSize == recorder.bounds.size)
+
         screen.isHidden = true
         inactive.isHidden = false
         inactive.bounds = CGRect(x: 0, y: 0, width: 600, height: 400)
@@ -295,7 +303,7 @@ struct NativeDeviceCanvasTests {
         defer { window.close() }
         window.contentView = hosting
         hosting.projection = NativeCanvasProjection(hosting: hosting, presentation: presentation, pointsPerInch: nil,
-                                                    frameMargin: { 0 }, screenLayers: { _ in [screen] })
+                                                    frameMargin: { 0 }, screenLayers: { _ in surface.sublayers ?? [] })
         hosting.layoutSubtreeIfNeeded()
         func wait(for condition: @escaping @MainActor () -> Bool) async -> Bool {
             let expectation = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
@@ -309,8 +317,27 @@ struct NativeDeviceCanvasTests {
         try #require(await wait { presentation.picture.askedZoom == 2 && presentation.picture.isMoving })
         // DeviceKit has drawn the device at twice the size and turned it meanwhile.
         screen.bounds = CGRect(x: 0, y: 0, width: 800, height: 400)
-        #expect(await wait { !presentation.picture.isMoving && presentation.viewport?.size == CGSize(width: 400, height: 200) },
-                "The picture is \(presentation.picture), of \(String(describing: presentation.viewport))")
+        try #require(await wait { !presentation.picture.isMoving && presentation.viewport?.size == CGSize(width: 400, height: 200) },
+                     "The picture is \(presentation.picture), of \(String(describing: presentation.viewport))")
+
+        // Returning during another zoom replaces the graph before its screens appear.
+        let fitted = presentation.viewport
+        presentation.magnification = 1
+        hosting.projection?.scaleChanged()
+        let replacement = CALayer()
+        replacement.isHidden = true
+        surface.sublayers = [replacement]
+        hosting.projection?.update()
+        #expect(presentation.viewport == fitted)
+
+        // The new graph first draws at 3×, with the screen ten points right of center.
+        presentation.magnification = 3
+        hosting.projection?.scaleChanged()
+        replacement.bounds = CGRect(x: 0, y: 0, width: 1200, height: 600)
+        replacement.position = CGPoint(x: 1030, y: 1000)
+        replacement.isHidden = false
+        hosting.projection?.update()
+        #expect(await wait { presentation.viewport?.midX == 10 })
     }
 
     /// The canvas frames the host at the scaled composition; Fit often shrinks a device below its natural size.
