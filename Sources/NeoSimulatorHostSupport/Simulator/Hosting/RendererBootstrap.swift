@@ -39,11 +39,18 @@ package final class RendererBootstrap {
     /// Loads the runtime and makes the application that hosts it.
     package func makeApplication(xcodeURL: URL, isManaged: Bool, owner: RendererOwnerIdentity?,
                                  headless: Bool) async throws -> HostApplication {
-        let runtime = try await SimulatorPresentationRuntime.load(xcodeURL: xcodeURL)
+        let runtime: SimulatorIORuntime
+        if headless {
+            // The manager presents the screens. Validate the device Xcode without loading its UI frameworks here.
+            let installation = try await performBlockingIO { try XcodeInstallationInspector().xcode(at: xcodeURL) }
+            runtime = try await SimulatorIORuntime.load(xcodeURL: installation.applicationURL)
+        } else {
+            runtime = try await SimulatorPresentationRuntime.load(xcodeURL: xcodeURL).io
+        }
         SimulatorPreferences.migrateStandalonePreferences()
         HostPreferences.configure(defaults: .standard,
             deviceSettingsDefaults: UserDefaults(suiteName: "dev.lynnswap.NeoSimulator"))
-        return try HostApplication(runtime: runtime.io, conflicts: conflicts, isManaged: isManaged,
+        return try HostApplication(runtime: runtime, conflicts: conflicts, isManaged: isManaged,
                                    owner: owner, headless: headless)
     }
 }

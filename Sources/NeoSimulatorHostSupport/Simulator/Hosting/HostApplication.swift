@@ -36,8 +36,8 @@ package final class HostApplication: NSObject, NSApplicationDelegate, DeviceBrow
         self.isManaged = isManaged
         self.isHeadless = headless
         self.owner = owner
-        engine = try SimulatorScreenHost(runtime: runtime, conflicts: conflicts, presenter: DeviceWindowPresenter(),
-                                         isManaged: isManaged, headless: headless)
+        engine = try SimulatorScreenHost(runtime: runtime, conflicts: conflicts,
+                                         presenter: headless ? nil : DeviceWindowPresenter(), isManaged: isManaged, headless: headless)
         super.init()
         engine.onOwnershipChange = { [weak self] changed in
             guard let self, self.isManaged, !self.engine.isStopped else { return }
