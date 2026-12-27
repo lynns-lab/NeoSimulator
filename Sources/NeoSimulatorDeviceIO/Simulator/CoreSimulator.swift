@@ -700,6 +700,7 @@ package struct SimulatorInventorySnapshot: Sendable {
         package let deviceTypeIdentifier: String?
         package let isAvailable: Bool
         package let lastUsedAt: Date?
+        package let lastBootDate: Date?
         package let dataPath: String?
     }
     package struct Pair: Sendable {
@@ -710,6 +711,7 @@ package struct SimulatorInventorySnapshot: Sendable {
     }
     package let devices: [Device]
     package let pairs: [Pair]
+    package let bootDateFailures: [any Error]
 }
 
 package struct SimulatorDeviceRecord: Sendable {
@@ -1303,9 +1305,9 @@ package final class SimulatorDeviceSet {
         return devices
     }
 
-    package func inventory() async throws -> SimulatorInventorySnapshot {
+    package func inventory(includingBootDates: Bool = false) async throws -> SimulatorInventorySnapshot {
         try await channel.read("read the simulator inventory", limit: DeviceOperationLimit.deviceSet) { [native] in
-            try native.readInventory()
+            try native.readInventory(includingBootDates: includingBootDates)
         }
     }
 
@@ -1519,26 +1521,36 @@ private final class NativeDeviceSet: @unchecked Sendable {
         }
     }
 
-    func readInventory() throws -> SimulatorInventorySnapshot {
+    func readInventory(includingBootDates: Bool) throws -> SimulatorInventorySnapshot {
         let opened = try open(), messages = interface.inventory
+        var bootDateFailures: [any Error] = []
         let devices = try unsafe interface.devicesByUDID.unsafeInvoke(on: opened.object).allValues.compactMap { object -> SimulatorInventorySnapshot.Device? in
             let object = object as AnyObject
             guard let identifier = try unsafe interface.identifier.unsafeInvoke(on: object)?.uuidString else { return nil }
             let runtimeID = try unsafe interface.deviceRuntimeIdentifier.unsafeInvoke(on: object) ?? ""
             let runtime = try unsafe interface.deviceRuntime.unsafeInvoke(on: object)
             let type = try unsafe interface.deviceType.unsafeInvoke(on: object)
+            let state = try unsafe interface.guest.state.unsafeInvoke(on: object)
+            // SimDevice.available already validates its runtime, including the required files.
+            let available = try unsafe messages.available.unsafeInvoke(on: object)
+            var boot: Date?
+            if includingBootDates, available, state == 3 {
+                do { boot = try unsafe interface.guest.lastBootedAt.unsafeInvoke(on: object).map { $0 as Date } }
+                catch is CancellationError { throw CancellationError() }
+                catch { bootDateFailures.append(error) }
+            }
             return try SimulatorInventorySnapshot.Device(
                 identifier: identifier,
                 name: unsafe interface.name.unsafeInvoke(on: object) ?? "iOS Simulator",
                 runtimeIdentifier: runtimeID,
                 runtimeName: runtime.flatMap { try unsafe interface.runtimeName.unsafeInvoke(on: $0) } ?? runtimeID,
                 productFamily: type.flatMap { try unsafe messages.productFamily.unsafeInvoke(on: $0) } ?? "",
-                state: unsafe interface.guest.state.unsafeInvoke(on: object),
+                state: state,
                 modelIdentifier: type.flatMap { try unsafe messages.modelIdentifier.unsafeInvoke(on: $0) },
                 deviceTypeIdentifier: type.flatMap { try unsafe interface.deviceTypeIdentifier.unsafeInvoke(on: $0) },
-                // SimDevice.available already validates its runtime, including the required files.
-                isAvailable: unsafe messages.available.unsafeInvoke(on: object),
+                isAvailable: available,
                 lastUsedAt: unsafe messages.lastUsedAt.unsafeInvoke(on: object).map { $0 as Date },
+                lastBootDate: boot,
                 dataPath: unsafe interface.dataPath.unsafeInvoke(on: object))
         }
         let pairs = try unsafe interface.devicePairsByUUID.unsafeInvoke(on: opened.object).allValues.compactMap { object -> SimulatorInventorySnapshot.Pair? in
@@ -1551,7 +1563,7 @@ private final class NativeDeviceSet: @unchecked Sendable {
             return try SimulatorInventorySnapshot.Pair(identifier: identifier, watch: watchID, phone: phoneID,
                                                         isActive: unsafe messages.active.unsafeInvoke(on: object))
         }
-        return SimulatorInventorySnapshot(devices: devices, pairs: pairs)
+        return SimulatorInventorySnapshot(devices: devices, pairs: pairs, bootDateFailures: bootDateFailures)
     }
 
     func readCatalog() throws -> SimulatorCatalog {
