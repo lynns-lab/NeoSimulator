@@ -312,6 +312,26 @@ struct DeviceInventoryTests {
         #expect(installations.map(\.applicationURL) == [fixture.targetXcodeURL])
     }
 
+    @Test(arguments: [false, true])
+    func discoveryFollowsReplacedApplicationLinksWithoutDuplicatingTheSelectedXcode(linkedRoot: Bool) async throws {
+        let selected = try InstallationFixture(targetVersion: "27.2")
+        let alternate = try InstallationFixture(targetVersion: "27.3")
+        let inspector = XcodeInstallationInspector(environment: ["DEVELOPER_DIR": selected.developerDirectoryURL.path])
+        let root = linkedRoot ? selected.directory.url.appending(path: "Current") : selected.applicationsURL
+        if linkedRoot { try FileManager.default.createSymbolicLink(at: root, withDestinationURL: selected.applicationsURL) }
+        let link = selected.applicationsURL.appending(path: "Tools.app")
+        func discover(linkingTo target: URL) async throws -> [URL] {
+            try FileManager.default.createSymbolicLink(at: link, withDestinationURL: target)
+            let installations = try await inspector.discoverXcodes(searchLocations: [root])
+            try FileManager.default.removeItem(at: link)
+            return installations.map(\.applicationURL)
+        }
+
+        #expect(try await discover(linkingTo: selected.neoHostURL) == [selected.targetXcodeURL])
+        #expect(try await discover(linkingTo: alternate.targetXcodeURL) == [alternate.targetXcodeURL, selected.targetXcodeURL])
+        #expect(try await discover(linkingTo: selected.targetXcodeURL) == [selected.targetXcodeURL])
+    }
+
     @Test func inventoryOrdersNewDevicesByRuntimeThenByName() async throws {
         func record(_ name: String, _ runtime: String) -> SimulatorInventorySnapshot.Device {
             .init(identifier: name, name: name, runtimeIdentifier: runtime, runtimeName: runtime,
