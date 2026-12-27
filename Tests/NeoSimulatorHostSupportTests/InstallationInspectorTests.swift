@@ -459,8 +459,22 @@ struct XcodeConnectionsTests {
             RendererRegistration(processIdentifier: Int32(index + 1), applicationPath: "/Renderer.app", xcodePath: connection.xcodeURL.path,
                                  sessionIdentifier: "session\(index)", deviceIdentifiers: [connection.deviceID])
         }
-        #expect(normalDevice.inventoryCopy(owners: registrations).ownerXcodeURL == normal.xcodeURL)
-        #expect(cloneDevice.inventoryCopy(owners: registrations).ownerXcodeURL == clone.xcodeURL)
+        let ownership = RendererOwnership(registrations)
+        let catalog = [normalDevice, cloneDevice]
+        let owned = ownership.assigningXcodes(to: catalog)
+        let normalXcode = URL(filePath: normal.xcodeURL.path, directoryHint: .isDirectory)
+        let cloneXcode = URL(filePath: clone.xcodeURL.path, directoryHint: .isDirectory)
+        #expect(owned == [normalDevice.inventoryCopy(ownerXcodeURL: normalXcode), cloneDevice.inventoryCopy(ownerXcodeURL: cloneXcode)])
+        let inventory = catalog.map(InventoryDevice.simulator)
+        #expect(ownership.assigningXcodes(to: inventory) == owned.map(InventoryDevice.simulator))
+
+        let opening = RendererRegistration(processIdentifier: 3, applicationPath: "/Renderer.app", xcodePath: normalXcode.path,
+            sessionIdentifier: "moving", deviceIdentifiers: [clone.deviceID])
+        #expect(RendererOwnership(registrations + [opening]).assigningXcodes(to: catalog) == owned)
+        #expect(RendererOwnership([opening]).assigningXcodes(to: inventory) == [
+            .simulator(normalDevice), .simulator(cloneDevice.inventoryCopy(ownerXcodeURL: normalXcode))
+        ])
+        #expect(RendererOwnership([]).assigningXcodes(to: inventory) == inventory)
         #expect(try JSONDecoder().decode([RendererRegistration].self, from: JSONEncoder().encode(registrations)).flatMap(\.deviceIdentifiers) == [normal.deviceID, clone.deviceID])
     }
 
