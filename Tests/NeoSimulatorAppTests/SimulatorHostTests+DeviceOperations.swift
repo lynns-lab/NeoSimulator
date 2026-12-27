@@ -331,6 +331,44 @@ extension SimulatorHostTests {
         try await wait(timeout: .seconds(5)) { context == nil && monitor == nil }
     }
 
+    @Test(.timeLimit(.minutes(1)))
+    func aThumbnailCanReuseTheBezelWithoutKeepingItsDeviceClient() async throws {
+        let runtime = try await makeRuntime()
+        let path = try await runtime.io.openDeviceSet().resolvedPath()
+        let set = runtime.io.openDeviceSet(at: path)
+        guard let phone = try await set.refresh().first(where: { $0.productFamily == 1 && $0.chromeIdentifier != nil }),
+              let identifier = phone.chromeIdentifier else { return }
+
+        let renderer = DeviceThumbnailChromeRenderer()
+        let size = CGSize(width: 390, height: 844)
+        weak var context: AnyObject?
+        func render() async throws -> DeviceThumbnailChrome {
+            let lease = try #require(try await set.leaseClient(withIdentifier: phone.identifier))
+            context = lease.device.serviceContext
+            let draw = try await renderer.prepare(identifier: identifier, maskURL: phone.framebufferMaskURL,
+                                                  context: lease.device.serviceContext)
+            return try draw(size, phone.screenCornerRadius)
+        }
+        let first = try await render()
+        try await wait(timeout: .seconds(5)) { context == nil }
+        #expect(try await render() === first)
+        try await wait(timeout: .seconds(5)) { context == nil }
+
+        let lease = try #require(try await set.leaseClient(withIdentifier: phone.identifier))
+        let draw = try await renderer.prepare(identifier: identifier, maskURL: phone.framebufferMaskURL,
+                                              context: lease.device.serviceContext)
+        let larger = CGSize(width: 428, height: 926)
+        let resized = try draw(larger, phone.screenCornerRadius)
+        #expect(resized.displayRect.size != first.displayRect.size)
+        let radius = phone.screenCornerRadius + 1
+        #expect(try draw(larger, radius).cornerRadius == radius)
+        if first.mask != nil {
+            let unmasked = try await renderer.prepare(identifier: identifier, maskURL: nil,
+                                                       context: lease.device.serviceContext)
+            #expect(try unmasked(larger, radius).mask == nil)
+        }
+    }
+
     /// Only reads the guest. Each client here has its own context, and the only connection this cancels is its own.
     @Test(.timeLimit(.minutes(1)))
     func aDeviceClientIsSharedUntilItsOwnConnectionEnds() async throws {

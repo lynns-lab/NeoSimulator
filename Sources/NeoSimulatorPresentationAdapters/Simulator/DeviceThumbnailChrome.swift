@@ -20,33 +20,59 @@ package final class DeviceThumbnailChrome: Sendable {
     }
 }
 
+/// The row keeps each panel's static artwork for this boot. Only the connected screen holds the
+/// drawing closure, which captures its CoreSimulator context.
 @MainActor
-final class DeviceThumbnailChromeRenderer {
-    private let render: (CGSize, CGFloat) throws -> DeviceThumbnailChrome
-    private var cached: DeviceThumbnailChrome?
-    private var displaySize = CGSize.zero
+package final class DeviceThumbnailChromeRenderer {
+    typealias Draw = @MainActor (_ displaySize: CGSize, _ cornerRadius: CGFloat) throws -> DeviceThumbnailChrome
 
-    init(identifier: String, maskURL: URL?, context: AnyObject) async throws {
+    private var panels: [String: ThumbnailPanel] = [:]
+
+    package init() {}
+
+    func prepare(identifier: String, maskURL: URL?, context: AnyObject) async throws -> Draw {
+        let panel: ThumbnailPanel
+        let contextType: AnyClass = Swift.type(of: context)
+        if let current = panels[identifier], current.maskURL == maskURL, current.contextType == contextType {
+            panel = current
+        } else {
+            // Preserve the imported Objective-C class in the optional Swift setter's signature.
+            func preparePanel<Context>(_ type: Context.Type) async throws -> ThumbnailPanel {
+                try await ThumbnailPanel(identifier: identifier, maskURL: maskURL, contextType: type)
+            }
+            panel = try await _openExistential(contextType, do: preparePanel)
+            panels[identifier] = panel
+        }
+        return { size, radius in try panel.chrome(displaySize: size, cornerRadius: radius, context: context) }
+    }
+}
+
+@MainActor
+private final class ThumbnailPanel {
+    let maskURL: URL?
+    let contextType: Any.Type
+    private let render: (AnyObject, CGSize, CGFloat) throws -> DeviceThumbnailChrome
+    private var cached: (size: CGSize, appearance: NSAppearance.Name, chrome: DeviceThumbnailChrome)?
+
+    init<Context>(identifier: String, maskURL: URL?, contextType: Context.Type) async throws {
+        self.maskURL = maskURL
+        self.contextType = contextType
         let mask: CGImage?
         if let maskURL {
-            guard let image = NSImage(contentsOf: maskURL) else {
-                throw SimulatorError.unavailable("The simulator's screen mask is unavailable.")
+            mask = try await performBlockingIO {
+                guard let image = NSImage(contentsOf: maskURL) else {
+                    throw SimulatorError.unavailable("The simulator's screen mask is unavailable.")
+                }
+                var rect = CGRect(origin: .zero, size: image.size)
+                let scale = 96 / max(rect.width, rect.height)
+                rect.size = CGSize(width: rect.width * scale, height: rect.height * scale)
+                return image.cgImage(forProposedRect: &rect, context: nil, hints: nil)
             }
-            var rect = CGRect(origin: .zero, size: image.size)
-            let scale = 96 / max(rect.width, rect.height)
-            rect.size = CGSize(width: rect.width * scale, height: rect.height * scale)
-            mask = image.cgImage(forProposedRect: &rect, context: nil, hints: nil)
         } else { mask = nil }
         let abi = ABIRuntime.shared
         let type = try await abi.resolve(.swift(.type("SimulatorKit.SimDisplayChromeView")))
         let make = try await type.resolve(.swift(.initializer("init(frame:)", as: ((CGRect) -> NSView).self)))
-        let view = try unsafe make.unsafeInvoke(.zero)
-        // Preserve the imported Objective-C class in the optional Swift setter's signature.
-        func assignContext<Context>(_ contextType: Context.Type) async throws {
-            let set = try await type.resolve(.swift(.setter("context", as: ((Context?) -> Void).self)))
-            try unsafe set.unsafeInvoke(on: view, context as? Context)
-        }
-        try await _openExistential(Swift.type(of: context), do: assignContext)
+        let setContext = try await type.resolve(.swift(.setter("context", as: ((Context?) -> Void).self)))
         let setIdentifier = try await type.resolve(.swift(.setter("chromeIdentifier", as: ((String?) -> Void).self)))
         let setSize = try await type.resolve(.swift(.setter("displaySize", as: ((CGSize) -> Void).self)))
         let setScale = try await type.resolve(.swift(.setter("renderScale", as: ((CGFloat) -> Void).self)))
@@ -54,16 +80,20 @@ final class DeviceThumbnailChromeRenderer {
         let stateType = try await abi.resolve(.swift(.type("SimulatorKit.SimDisplayChromeView.State")))
         let setState = try await type.resolve(.swift(.setter("state", as: ((NativeSwiftValue) -> Void).self,
             valueABIs: [stateType: try .opaque(named: stateType.name)])))
-        try unsafe setIdentifier.unsafeInvoke(on: view, identifier)
-        try unsafe setSimple.unsafeInvoke(on: view, false)
-        try unsafe setState.unsafeInvoke(on: view, stateType.makeEnumCase(named: "active"))
         let getChrome = try await type.resolve(.swift(.getter("chrome", as: (() -> NativeSwiftValue?).self)))
         let chromeType = try await abi.resolve(.swift(.type("SimulatorKit.SimDeviceChrome")))
         let chromeFrame = try await chromeType.resolve(.swift(.method("chromeFrame(displaySize:renderScale:)",
             as: ((CGSize, CGFloat) -> CGRect).self, receiverABI: .opaque(named: chromeType.name))))
         let screenFrame = try await chromeType.resolve(.swift(.method("framebufferFrame(displaySize:renderScale:)",
             as: ((CGSize, CGFloat) -> CGRect).self, receiverABI: .opaque(named: chromeType.name))))
-        render = { size, radius in
+        render = { context, size, radius in
+            // SimulatorKit animates the buttons. Set up and draw the view in one turn so the first
+            // image matches subsequent renders even when resolving the bindings took longer.
+            let view = try unsafe make.unsafeInvoke(.zero)
+            try unsafe setContext.unsafeInvoke(on: view, context as? Context)
+            try unsafe setIdentifier.unsafeInvoke(on: view, identifier)
+            try unsafe setSimple.unsafeInvoke(on: view, false)
+            try unsafe setState.unsafeInvoke(on: view, stateType.makeEnumCase(named: "active"))
             try unsafe setSize.unsafeInvoke(on: view, size)
             guard let chrome = try unsafe getChrome.unsafeInvoke(on: view) else {
                 throw SimulatorError.unavailable("The simulator's device bezel is unavailable.")
@@ -86,11 +116,12 @@ final class DeviceThumbnailChromeRenderer {
         }
     }
 
-    func chrome(displaySize: CGSize, cornerRadius: CGFloat) throws -> DeviceThumbnailChrome {
-        if let cached, self.displaySize == displaySize, cached.cornerRadius == cornerRadius { return cached }
-        let result = try render(displaySize, cornerRadius)
-        self.displaySize = displaySize
-        cached = result
-        return result
+    func chrome(displaySize: CGSize, cornerRadius: CGFloat, context: AnyObject) throws -> DeviceThumbnailChrome {
+        let appearance = NSApplication.shared.effectiveAppearance.name
+        if let cached, cached.size == displaySize, cached.chrome.cornerRadius == cornerRadius,
+           cached.appearance == appearance { return cached.chrome }
+        let chrome = try render(context, displaySize, cornerRadius)
+        cached = (displaySize, appearance, chrome)
+        return chrome
     }
 }
