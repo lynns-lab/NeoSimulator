@@ -207,8 +207,29 @@ extension SimulatorHostTests {
             _ = try await SimulatorDeviceCatalog.read(xcodeURL: runtime.xcodeURL, deviceSet: selected.address.location)
         }
         #expect(catalogRead.identifier == "simulator-device-set")
+        let address = DeviceAddress(identifier: UUID().uuidString, in: selected.address.location)
+        let lookup = try await #require(throws: DeviceIOError.self) {
+            _ = try await SimulatorDeviceCatalog.device(at: address, xcodeURL: runtime.xcodeURL)
+        }
+        #expect(lookup.identifier == "simulator-device-set")
         let current = runtime.io.openDeviceSet(at: first.path)
         #expect(current !== selected && current === runtime.io.openDeviceSet(at: second.path))
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func nativeInventoryLooksUpOneSimulatorByUDID() async throws {
+        let runtime = try await makeRuntime()
+        let set = runtime.io.openDeviceSet()
+        let missing = try await set.inventory(for: UUID().uuidString)
+        #expect(missing.devices.isEmpty && missing.pairs.isEmpty)
+
+        let snapshot = try await set.inventory()
+        let paired = snapshot.devices.first { device in snapshot.pairs.contains { $0.phone == device.identifier } }
+        guard let identifier = (paired ?? snapshot.devices.first)?.identifier else { return }
+        let result = try await set.inventory(for: identifier.lowercased())
+        #expect(result.devices.map(\.identifier) == [identifier])
+        let pairs = snapshot.pairs.filter { $0.watch == identifier || $0.phone == identifier }
+        #expect(Set(result.pairs.map(\.identifier)) == Set(pairs.map(\.identifier)))
     }
 
     @Test(.timeLimit(.minutes(1)))

@@ -1305,9 +1305,10 @@ package final class SimulatorDeviceSet {
         return devices
     }
 
-    package func inventory(includingBootDates: Bool = false) async throws -> SimulatorInventorySnapshot {
+    /// A single-device snapshot includes its pairings even though the companion is outside the result.
+    package func inventory(for identifier: String? = nil, includingBootDates: Bool = false) async throws -> SimulatorInventorySnapshot {
         try await channel.read("read the simulator inventory", limit: DeviceOperationLimit.deviceSet) { [native] in
-            try native.readInventory(includingBootDates: includingBootDates)
+            try native.readInventory(for: identifier, includingBootDates: includingBootDates)
         }
     }
 
@@ -1535,12 +1536,22 @@ private final class NativeDeviceSet: @unchecked Sendable {
         }
     }
 
-    func readInventory(includingBootDates: Bool) throws -> SimulatorInventorySnapshot {
+    func readInventory(for identifier: String?, includingBootDates: Bool) throws -> SimulatorInventorySnapshot {
         let opened = try open(), messages = interface.inventory
+        let byUDID = try unsafe interface.devicesByUDID.unsafeInvoke(on: opened.object)
+        let objects: [Any]
+        if let identifier {
+            guard let uuid = NSUUID(uuidString: identifier), let device = byUDID[uuid] else {
+                return SimulatorInventorySnapshot(devices: [], pairs: [], bootDateFailures: [])
+            }
+            objects = [device]
+        } else {
+            objects = byUDID.allValues
+        }
         var runtimeNames = ProfileValues<String?>()
         var types = ProfileValues<(family: String?, model: String?, identifier: String?)>()
         var bootDateFailures: [any Error] = []
-        let devices = try unsafe interface.devicesByUDID.unsafeInvoke(on: opened.object).allValues.compactMap { object -> SimulatorInventorySnapshot.Device? in
+        let devices = try objects.compactMap { object -> SimulatorInventorySnapshot.Device? in
             let object = object as AnyObject
             guard let identifier = try unsafe interface.identifier.unsafeInvoke(on: object)?.uuidString else { return nil }
             let runtimeID = try unsafe interface.deviceRuntimeIdentifier.unsafeInvoke(on: object) ?? ""
@@ -1577,6 +1588,7 @@ private final class NativeDeviceSet: @unchecked Sendable {
                 lastBootDate: boot,
                 dataPath: unsafe interface.dataPath.unsafeInvoke(on: object))
         }
+        let requestedID = identifier?.uppercased()
         let pairs = try unsafe interface.devicePairsByUUID.unsafeInvoke(on: opened.object).allValues.compactMap { object -> SimulatorInventorySnapshot.Pair? in
             let object = object as AnyObject
             guard let identifier = try unsafe messages.pairIdentifier.unsafeInvoke(on: object)?.uuidString,
@@ -1584,6 +1596,7 @@ private final class NativeDeviceSet: @unchecked Sendable {
                   let phone = try unsafe messages.phone.unsafeInvoke(on: object),
                   let watchID = try unsafe interface.identifier.unsafeInvoke(on: watch)?.uuidString,
                   let phoneID = try unsafe interface.identifier.unsafeInvoke(on: phone)?.uuidString else { return nil }
+            if let requestedID, requestedID != watchID && requestedID != phoneID { return nil }
             return try SimulatorInventorySnapshot.Pair(identifier: identifier, watch: watchID, phone: phoneID,
                                                         isActive: unsafe messages.active.unsafeInvoke(on: object))
         }

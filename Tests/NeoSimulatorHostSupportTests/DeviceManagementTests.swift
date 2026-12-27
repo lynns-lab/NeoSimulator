@@ -488,9 +488,9 @@ struct DeviceManagementTests {
         let device = Self.simulator("A", isAvailable: false)
         let selection = Task {
             try await SimulatorHostController.managementDevice(for: device, xcodeURLs: [first, second]) { xcode, _ in
-                if xcode == first { return [device] }
+                if xcode == first { return device }
                 _ = try await reads.run(command)
-                return []
+                return nil
             }
         }
         let identifier = try #require(try await held.waitUntilStarted(1).first)
@@ -540,7 +540,7 @@ struct DeviceManagementTests {
         let xcode = URL(fileURLWithPath: "/Xcode.app")
         await #expect(throws: HostOperationError.self) {
             _ = try await SimulatorHostController.managementDevice(for: original, xcodeURLs: [xcode]) { _, _ in
-                [replacement]
+                replacement
             }
         }
     }
@@ -875,8 +875,8 @@ private actor ManagementFixture {
             xcodePath: "/Xcode.app", sessionIdentifier: "session", deviceIdentifiers: [device.inventoryID]) : nil
         if !managementCatalogs.isEmpty {
             let catalogs = managementCatalogs
-            let selected = try await SimulatorHostController.managementDevice(for: device, xcodeURLs: catalogs.map { $0.0 }) { xcode, location in
-                return catalogs.first { $0.0 == xcode }?.1.filter { $0.address.location == location } ?? []
+            let selected = try await SimulatorHostController.managementDevice(for: device, xcodeURLs: catalogs.map { $0.0 }) { xcode, address in
+                catalogs.first { $0.0 == xcode }?.1.first { $0.address == address }
             }
             return DeviceManagementContext(device: selected.device, xcodeURL: selected.xcodeURL, renderer: renderer)
         }
