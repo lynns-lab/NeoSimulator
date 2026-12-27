@@ -469,9 +469,7 @@ package actor SimulatorHostController {
             }
             let catalog = Dictionary(grouping: catalogs, by: \.inventoryID).values.compactMap(\.first).sorted { $0.descriptiveName.localizedStandardCompare($1.descriptiveName) == .orderedAscending }
             let renderers = try await self.registeredRenderers()
-            return catalog.map { device in
-                device.inventoryCopy(owners: renderers)
-            }
+            return RendererOwnership(renderers).assigningXcodes(to: catalog)
         }
     }
 

@@ -144,7 +144,7 @@ struct DeviceInventoryTests {
             """#.utf8), stderr: Data())
         })
         if case .simulator(let retained) = joined {
-            let info = await DeviceInspector(device: .simulator(retained.inventoryCopy(owners: [])),
+            let info = await DeviceInspector(device: .simulator(retained.inventoryCopy(ownerXcodeURL: nil)),
                 simulatorXcodeURL: normal.ownerXcodeURL, transport: transport).info()
             #expect(info.issues.isEmpty)
             let knownFields: [String: DeviceInfoValue] = [

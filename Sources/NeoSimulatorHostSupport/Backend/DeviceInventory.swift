@@ -17,10 +17,7 @@ extension SimulatorHostController {
             issues.append(DeviceInventoryIssue(source: .rendererOwnership, error: error))
         }
         let result = try await snapshot
-        let devices = result.devices.map { item -> InventoryDevice in
-            guard case .simulator(let device) = item else { return item }
-            return .simulator(device.inventoryCopy(owners: owners))
-        }
+        let devices = RendererOwnership(owners).assigningXcodes(to: result.devices)
         return DeviceInventorySnapshot(devices: devices, issues: result.issues + issues, sources: result.sources)
     }
 }
@@ -38,7 +35,7 @@ extension SimulatorHostController: DeviceStateSource {
         let preferred: URL?
         if case .simulator(let simulator) = device {
             let owner = try await registeredRenderers().first { $0.deviceIdentifiers.contains(simulator.inventoryID) }
-            preferred = owner.map { URL(fileURLWithPath: $0.xcodePath) } ?? simulator.ownerXcodeURL ?? simulator.catalogXcodeURL
+            preferred = owner?.xcodeURL ?? simulator.ownerXcodeURL ?? simulator.catalogXcodeURL
         } else { preferred = nil }
         return try await makeDeviceInspector(device: device, preferredXcodeURL: preferred, reads: reads)
     }
@@ -67,10 +64,47 @@ extension SimulatorHostController: DeviceStateSource {
     }
 }
 
-extension SimulatorHostDevice {
-    package func inventoryCopy(owners: [RendererRegistration]) -> Self {
-        let owner = owners.first { $0.deviceIdentifiers.contains(inventoryID) }
-        return inventoryCopy(ownerXcodeURL: owner.map { URL(fileURLWithPath: $0.xcodePath) })
+/// Ownership for one fresh catalog. The same UDID can be open from different sets.
+struct RendererOwnership {
+    private let xcodes: [DeviceInventoryID: URL]
+
+    init(_ registrations: [RendererRegistration]) {
+        let count = registrations.reduce(0) { $0 + $1.deviceIdentifiers.count }
+        var xcodes = Dictionary<DeviceInventoryID, URL>(minimumCapacity: count)
+        // During a handoff two renderers can briefly list the same device. Keep the first match.
+        for registration in registrations.reversed() where !registration.deviceIdentifiers.isEmpty {
+            let xcode = registration.xcodeURL
+            for id in registration.deviceIdentifiers { xcodes[id] = xcode }
+        }
+        self.xcodes = xcodes
+    }
+
+    func assigningXcodes(to devices: [InventoryDevice]) -> [InventoryDevice] {
+        assigningXcodes(to: devices, id: { $0.id }) { item, url in
+            guard case .simulator(let device) = item else { return item }
+            return .simulator(device.inventoryCopy(ownerXcodeURL: url))
+        }
+    }
+
+    func assigningXcodes(to devices: [SimulatorHostDevice]) -> [SimulatorHostDevice] {
+        assigningXcodes(to: devices, id: { $0.inventoryID }) { $0.inventoryCopy(ownerXcodeURL: $1) }
+    }
+
+    private func assigningXcodes<Row>(
+        to devices: [Row], id: (Row) -> DeviceInventoryID, assign: (Row, URL) -> Row
+    ) -> [Row] {
+        guard !xcodes.isEmpty else { return devices }
+        // The catalog has one row per device. With a single open screen, avoid hashing every row.
+        if xcodes.count == 1, let (deviceID, url) = xcodes.first {
+            guard let index = devices.firstIndex(where: { id($0) == deviceID }) else { return devices }
+            var result = devices
+            result[index] = assign(devices[index], url)
+            return result
+        }
+        return devices.map { item in
+            guard let url = xcodes[id(item)] else { return item }
+            return assign(item, url)
+        }
     }
 }
 
