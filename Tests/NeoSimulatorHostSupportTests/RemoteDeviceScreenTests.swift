@@ -603,8 +603,11 @@ struct RemoteDeviceScreenTests {
         let reported = RemoteDeviceDisplay(pixelSize: CGSize(width: 1260, height: 2736), scale: 3,
             chromeIdentifier: "com.apple.dt.devicekit.chrome.phone12", maskIdentifier: "1506CF9E-8F5F-48D9-91CA-E852368519A5")
         let unreported = RemoteDeviceDisplay(pixelSize: reported.pixelSize, scale: reported.scale, chromeIdentifier: nil, maskIdentifier: nil)
-        let resources = try #require(try RemoteDeviceChromeResources(display: reported, productType: nil))
-        #expect(try RemoteDeviceChromeResources(display: unreported, productType: "iPhone18,4") == resources)
+        let resources = try #require(try await RemoteDeviceChromeResources.load(display: reported, productType: nil))
+        #expect(try await RemoteDeviceChromeResources.load(display: unreported, productType: "iPhone18,4") == resources)
+        let missingMask = RemoteDeviceDisplay(pixelSize: reported.pixelSize, scale: reported.scale,
+                                              chromeIdentifier: reported.chromeIdentifier, maskIdentifier: nil)
+        #expect(try await RemoteDeviceChromeResources.load(display: missingMask, productType: "iPhone18,4") == resources)
         // Its side button sends the same consumer usage as the screen's Lock control.
         #expect(resources.mask != nil && resources.buttons["power"] == RemoteDeviceChromeButton(usagePage: 0x0c, usage: 0x30))
         let session = RemoteDeviceScreenSession(device: try device(), readDisplay: { _ in reported }) { _, _, _ in
@@ -867,6 +870,7 @@ struct RemoteDeviceScreenTests {
         #expect(frame.display == cover && frame.angle == 0)
         await wait(session) { frame.display == inner }
         #expect(frame.chrome !== closed && closed.view.superview == nil && frame.angle == 90)
+        let opened = try #require(frame.chrome)
         // A display without installed chrome does not stay inside another display's chrome, on a return to it either.
         let bare = RemoteDeviceDisplay(
             pixelSize: inner.pixelSize, scale: inner.scale, chromeIdentifier: nil, maskIdentifier: nil)
@@ -878,6 +882,23 @@ struct RemoteDeviceScreenTests {
         }
         #expect(frame.display == nil && reads == settled)
         try await session.stop()
+
+        // The canvas must reserve the largest inset of either panel, just as the interactive frames do.
+        var panels: [(identifier: String, size: CGSize)] = []
+        var expected: CGFloat = 0
+        for (display, chrome) in [(inner, opened), (cover, closed)] {
+            let points = CGSize(width: display.pixelSize.width / display.scale, height: display.pixelSize.height / display.scale)
+            panels.append((try #require(display.chromeIdentifier), points))
+            let layout = try #require(try chrome.layout(for: display, fitting: points))
+            let scale = layout.screen.width / points.width
+            expected = max(expected, max(layout.screen.minX, layout.screen.minY,
+                layout.size.width - layout.screen.maxX, layout.size.height - layout.screen.maxY) / scale)
+        }
+        let margin = try #require(try await NativeDeviceChrome.frameMargin(for: panels))
+        #expect(abs(margin - expected) < 0.001)
+        #expect(try await NativeDeviceChrome.frameMargin(for: []) == 0)
+        panels.append(("missing", inner.pixelSize))
+        #expect(try await NativeDeviceChrome.frameMargin(for: panels) == nil)
 
         // A transport that draws the whole device, as DeviceKit's device view does, gets no frame around it.
         let drawing = ScreenFixtureTransport()

@@ -20,40 +20,51 @@ package struct RemoteDeviceChromeButton: Equatable, Sendable {
 }
 
 /// The installed DeviceKit artwork for one display: its chrome bundle and framebuffer mask.
-package struct RemoteDeviceChromeResources: Equatable {
+package struct RemoteDeviceChromeResources: Equatable, Sendable {
     package static let deviceKitDirectory = URL(fileURLWithPath: "/Library/Developer/DeviceKit", isDirectory: true)
 
-    package let bundle: URL
+    package let bundle: Bundle
     package let mask: URL?
     package let buttons: [String: RemoteDeviceChromeButton]
 
     /// Prefers the identifiers the display reports, then the product's entry in DeviceKit's chrome map, as DeviceKit does.
-    package init?(display: RemoteDeviceDisplay, productType: String?, directory: URL = deviceKitDirectory) throws {
-        let map = try Self.chromeMap(in: directory)[productType ?? ""]
-        guard let identifier = display.chromeIdentifier ?? map?["ChromeIdentifier"],
-              let bundle = try Self.chromeBundle(identifier, in: directory) else { return nil }
-        self.bundle = bundle
-        mask = (display.maskIdentifier ?? map?["FramebufferIdentifier"]).map {
+    @concurrent
+    package static func load(display: RemoteDeviceDisplay, productType: String?,
+                             directory: URL = deviceKitDirectory) async throws -> Self? {
+        let fallback: [String: String]?
+        if let productType, display.chromeIdentifier == nil || display.maskIdentifier == nil {
+            fallback = try chromeMapEntry(for: productType, in: directory)
+        } else { fallback = nil }
+        guard let identifier = display.chromeIdentifier ?? fallback?["ChromeIdentifier"],
+              let bundle = try bundles(for: [identifier], in: directory)[identifier] else { return nil }
+        let mask = (display.maskIdentifier ?? fallback?["FramebufferIdentifier"]).map {
             directory.appendingPathComponent("FramebufferMasks/\($0).pdf")
         }.flatMap { FileManager.default.fileExists(atPath: $0.path) ? $0 : nil }
-        buttons = try Self.buttons(in: bundle)
+        return try Self(bundle: bundle, mask: mask, buttons: buttons(in: bundle.bundleURL))
     }
 
-    private static func chromeMap(in directory: URL) throws -> [String: [String: String]] {
+    private static func chromeMapEntry(for product: String, in directory: URL) throws -> [String: String]? {
         let url = directory.appendingPathComponent("chrome_map.plist")
-        guard FileManager.default.fileExists(atPath: url.path) else { return [:] }
+        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
         let value = try PropertyListSerialization.propertyList(from: Data(contentsOf: url), format: nil)
         guard let map = value as? [String: [String: Any]] else {
             throw RemoteScreenError.io("device-chrome-map", "DeviceKit's chrome map has an unexpected format.")
         }
-        return map.mapValues { $0.compactMapValues { $0 as? String } }
+        return map[product]?.compactMapValues { $0 as? String }
     }
 
-    private static func chromeBundle(_ identifier: String, in directory: URL) throws -> URL? {
+    fileprivate static func bundles(for identifiers: Set<String>, in directory: URL) throws -> [String: Bundle] {
         let chrome = directory.appendingPathComponent("Chrome", isDirectory: true)
-        guard FileManager.default.fileExists(atPath: chrome.path) else { return nil }
-        return try FileManager.default.contentsOfDirectory(at: chrome, includingPropertiesForKeys: nil)
-            .first { $0.pathExtension == "devicechrome" && Bundle(url: $0)?.bundleIdentifier == identifier }
+        guard FileManager.default.fileExists(atPath: chrome.path) else { return [:] }
+        var missing = identifiers
+        var found: [String: Bundle] = [:]
+        for url in try FileManager.default.contentsOfDirectory(at: chrome, includingPropertiesForKeys: nil)
+        where url.pathExtension == "devicechrome" {
+            guard let bundle = Bundle(url: url), let name = bundle.bundleIdentifier, missing.remove(name) != nil else { continue }
+            found[name] = bundle
+            if missing.isEmpty { break }
+        }
+        return found
     }
 
     private static func buttons(in bundle: URL) throws -> [String: RemoteDeviceChromeButton] {
@@ -95,59 +106,109 @@ package final class NativeDeviceChrome {
     private let presentation = NativeChromePresentation()
     private let model: NativeSwiftValue
     private let chrome: NativeSwiftValue
-    private let makeSize: NativeSwiftFunction<(CGSize, CGFloat) -> NativeSwiftValue>
-    private let apply: NativeSwiftMethod<(NativeSwiftValue?, NativeSwiftValue?, CGSize) -> Void>
-    private let readLayout: NativeSwiftMethod<() -> NativeSwiftValue?>
-    private let fullFrame: NativeSwiftMethod<() -> CGRect>
-    private let framebufferFrame: NativeSwiftMethod<() -> CGRect>
+    private let bindings: Bindings
     private var applied: (display: RemoteDeviceDisplay, size: CGSize, layout: Layout?)?
     private var buttonEvents: Task<Void, Never>?
 
-    package init(resources: RemoteDeviceChromeResources) async throws {
-        guard let bundle = Bundle(url: resources.bundle) else {
-            throw RemoteScreenError.unavailable("device-chrome", "The device's frame artwork could not be opened.")
+    /// The native canvas needs the frame around the screens, without the interactive view and its input handlers.
+    /// A panel with missing artwork keeps the entire rendering surface visible.
+    @concurrent
+    package static func frameMargin(for panels: [(identifier: String, size: CGSize)],
+                                    in directory: URL = RemoteDeviceChromeResources.deviceKitDirectory) async throws -> CGFloat? {
+        guard !panels.isEmpty else { return 0 }
+        let bundles = try RemoteDeviceChromeResources.bundles(for: Set(panels.map(\.identifier)), in: directory)
+        let (make, fullFrame, framebufferFrame) = try await ABIRuntime.shared.prepare { runtime in
+            let type = try runtime.resolveAndWait(.swift(.type("DeviceKit.DisplayChrome")))
+            let abi = try NativeType.opaque(named: type.name)
+            let full = try type.resolveAndWait(.swift(.method("fullFrame(displaySize:renderScale:)",
+                as: ((CGSize, CGFloat) -> CGRect).self, receiverABI: abi)))
+            let screen = try type.resolveAndWait(.swift(.method("framebufferFrame(displaySize:renderScale:)",
+                as: ((CGSize, CGFloat) -> CGRect).self, receiverABI: abi)))
+            return (try initializer(for: type), full, screen)
         }
-        let runtime = ABIRuntime.shared
-        let modelType = try await runtime.resolve(.swift(.type("DeviceKit.DisplayViewModel")))
-        let chromeType = try await runtime.resolve(.swift(.type("DeviceKit.DisplayChrome")))
-        let inputType = try await runtime.resolve(.swift(.type("DeviceKit.DisplayChrome.Input")))
-        let sizeType = try await runtime.resolve(.swift(.type("DeviceKit.DisplaySize")))
-        let layoutType = try await runtime.resolve(.swift(.type("DeviceKit.DisplayViewLayout")))
-        let viewType = try await runtime.resolve(.swift(.type("DeviceKit.ChromeView")))
-        // These DeviceKit values are resilient; their exported members pass them indirectly.
-        let abis = try Dictionary(uniqueKeysWithValues: [chromeType, inputType, sizeType, layoutType, viewType]
-            .map { ($0, try NativeType.opaque(named: $0.name)) })
-        let makeModel = try await modelType.resolve(.swift(.initializer("init()", as: (() -> NativeSwiftValue).self)))
-        let makeChrome = try await chromeType.resolve(.swift(.initializer("init(bundle:)",
-            as: ((Bundle) throws -> NativeSwiftValue).self, valueABIs: abis)))
-        let makeView = try await viewType.resolve(.swift(.initializer("init(viewModel:)",
-            as: ((NativeSwiftValue) -> NativeSwiftValue).self, valueABIs: abis)))
-        makeSize = try await sizeType.resolve(.swift(.initializer("init(pixelSize:uiScale:)",
-            as: ((CGSize, CGFloat) -> NativeSwiftValue).self, valueABIs: abis)))
-        apply = try await modelType.resolve(.swift(.method("apply(chrome:displaySize:containerSize:)",
-            as: ((NativeSwiftValue?, NativeSwiftValue?, CGSize) -> Void).self, valueABIs: abis)))
-        readLayout = try await modelType.resolve(.swift(.getter("viewLayout", as: (() -> NativeSwiftValue?).self, valueABIs: abis)))
-        fullFrame = try await layoutType.resolve(.swift(.getter("fullFrame", as: (() -> CGRect).self,
-            valueABIs: abis, receiverABI: abis[layoutType])))
-        framebufferFrame = try await layoutType.resolve(.swift(.getter("framebufferFrame", as: (() -> CGRect).self,
-            valueABIs: abis, receiverABI: abis[layoutType])))
-        let name = try await inputType.resolve(.swift(.getter("name", as: (() -> String).self,
-            valueABIs: abis, receiverABI: abis[inputType])))
-        typealias Handler = NativeSwiftClosure<(NativeSwiftValue) -> Void>
-        let setDown = try await modelType.resolve(.swift(.setter("onButtonDown", as: ((Handler?) -> Void).self, valueABIs: abis)))
-        let setUp = try await modelType.resolve(.swift(.setter("onButtonUp", as: ((Handler?) -> Void).self, valueABIs: abis)))
-        model = try unsafe makeModel.unsafeInvoke()
-        chrome = try unsafe makeChrome.unsafeInvoke(bundle)
-        mask = resources.mask.flatMap(NSImage.init(contentsOf:))
+        var margin: CGFloat = 0
+        for panel in panels {
+            guard let bundle = bundles[panel.identifier] else { return nil }
+            let chrome = try unsafe make.unsafeInvoke(bundle)
+            let outer = try unsafe fullFrame.unsafeInvoke(on: chrome, panel.size, 1)
+            let inner = try unsafe framebufferFrame.unsafeInvoke(on: chrome, panel.size, 1)
+            margin = max(margin, inner.minX - outer.minX, inner.minY - outer.minY,
+                         outer.maxX - inner.maxX, outer.maxY - inner.maxY)
+        }
+        return margin
+    }
+
+    nonisolated private static func initializer(for type: NativeSwiftType)
+        throws -> NativeSwiftFunction<(Bundle) throws -> NativeSwiftValue> {
+        try type.resolveAndWait(.swift(.initializer("init(bundle:)", as: ((Bundle) throws -> NativeSwiftValue).self,
+            valueABIs: [type: try .opaque(named: type.name)])))
+    }
+
+    @concurrent
+    private static func artwork(_ resources: RemoteDeviceChromeResources, using bindings: Bindings)
+        async throws -> sending (NativeSwiftValue, NSImage?) {
+        (try unsafe bindings.makeChrome.unsafeInvoke(resources.bundle), resources.mask.flatMap(NSImage.init(contentsOf:)))
+    }
+
+    private typealias Handler = NativeSwiftClosure<(NativeSwiftValue) -> Void>
+
+    private struct Bindings: Sendable {
+        let makeChrome: NativeSwiftFunction<(Bundle) throws -> NativeSwiftValue>
+        let makeModel: NativeSwiftFunction<() -> NativeSwiftValue>
+        let makeView: NativeSwiftFunction<(NativeSwiftValue) -> NativeSwiftValue>
+        let makeSize: NativeSwiftFunction<(CGSize, CGFloat) -> NativeSwiftValue>
+        let apply: NativeSwiftMethod<(NativeSwiftValue?, NativeSwiftValue?, CGSize) -> Void>
+        let readLayout: NativeSwiftMethod<() -> NativeSwiftValue?>
+        let fullFrame: NativeSwiftMethod<() -> CGRect>
+        let framebufferFrame: NativeSwiftMethod<() -> CGRect>
+        let name: NativeSwiftMethod<() -> String>
+        let setDown: NativeSwiftMethod<(Handler?) -> Void>
+        let setUp: NativeSwiftMethod<(Handler?) -> Void>
+
+        init(_ runtime: ABIRuntime) throws {
+            let modelType = try runtime.resolveAndWait(.swift(.type("DeviceKit.DisplayViewModel")))
+            let chromeType = try runtime.resolveAndWait(.swift(.type("DeviceKit.DisplayChrome")))
+            let inputType = try runtime.resolveAndWait(.swift(.type("DeviceKit.DisplayChrome.Input")))
+            let sizeType = try runtime.resolveAndWait(.swift(.type("DeviceKit.DisplaySize")))
+            let layoutType = try runtime.resolveAndWait(.swift(.type("DeviceKit.DisplayViewLayout")))
+            let viewType = try runtime.resolveAndWait(.swift(.type("DeviceKit.ChromeView")))
+            // These DeviceKit values are resilient; their exported members pass them indirectly.
+            let abis = try Dictionary(uniqueKeysWithValues: [chromeType, inputType, sizeType, layoutType, viewType]
+                .map { ($0, try NativeType.opaque(named: $0.name)) })
+            makeChrome = try NativeDeviceChrome.initializer(for: chromeType)
+            makeModel = try modelType.resolveAndWait(.swift(.initializer("init()", as: (() -> NativeSwiftValue).self)))
+            makeView = try viewType.resolveAndWait(.swift(.initializer("init(viewModel:)",
+                as: ((NativeSwiftValue) -> NativeSwiftValue).self, valueABIs: abis)))
+            makeSize = try sizeType.resolveAndWait(.swift(.initializer("init(pixelSize:uiScale:)",
+                as: ((CGSize, CGFloat) -> NativeSwiftValue).self, valueABIs: abis)))
+            apply = try modelType.resolveAndWait(.swift(.method("apply(chrome:displaySize:containerSize:)",
+                as: ((NativeSwiftValue?, NativeSwiftValue?, CGSize) -> Void).self, valueABIs: abis)))
+            readLayout = try modelType.resolveAndWait(.swift(.getter("viewLayout", as: (() -> NativeSwiftValue?).self, valueABIs: abis)))
+            fullFrame = try layoutType.resolveAndWait(.swift(.getter("fullFrame", as: (() -> CGRect).self,
+                valueABIs: abis, receiverABI: abis[layoutType])))
+            framebufferFrame = try layoutType.resolveAndWait(.swift(.getter("framebufferFrame", as: (() -> CGRect).self,
+                valueABIs: abis, receiverABI: abis[layoutType])))
+            name = try inputType.resolveAndWait(.swift(.getter("name", as: (() -> String).self,
+                valueABIs: abis, receiverABI: abis[inputType])))
+            setDown = try modelType.resolveAndWait(.swift(.setter("onButtonDown", as: ((Handler?) -> Void).self, valueABIs: abis)))
+            setUp = try modelType.resolveAndWait(.swift(.setter("onButtonUp", as: ((Handler?) -> Void).self, valueABIs: abis)))
+        }
+    }
+
+    package init(resources: RemoteDeviceChromeResources) async throws {
+        let bindings = try await ABIRuntime.shared.prepare { try Bindings($0) }
+        self.bindings = bindings
+        (chrome, mask) = try await Self.artwork(resources, using: bindings)
+        model = try unsafe bindings.makeModel.unsafeInvoke()
         // DeviceKit calls these from its chrome view; the stream keeps each press ordered before its release.
         let (events, continuation) = AsyncStream.makeStream(of: Result<(String, RemoteDeviceButtonState), any Error>.self)
         func handler(_ state: RemoteDeviceButtonState) throws -> Handler {
-            try Handler { input in continuation.yield(Result { (try unsafe name.unsafeInvoke(on: input), state) }) }
+            try Handler { input in continuation.yield(Result { (try unsafe bindings.name.unsafeInvoke(on: input), state) }) }
         }
-        try unsafe setDown.unsafeInvoke(on: model, handler(.down))
-        try unsafe setUp.unsafeInvoke(on: model, handler(.up))
+        try unsafe bindings.setDown.unsafeInvoke(on: model, handler(.down))
+        try unsafe bindings.setUp.unsafeInvoke(on: model, handler(.up))
         // The view's initializer consumes its argument; the model stays with this owner for layout.
-        let content = try unsafe makeView.unsafeInvoke(model.copy()).withCopy { raw -> AnyView in
+        let content = try unsafe bindings.makeView.unsafeInvoke(model.copy()).withCopy { raw -> AnyView in
             guard let view = raw as? any View else {
                 throw RemoteScreenError.unavailable("device-chrome-view", "DeviceKit returned a frame that is not a SwiftUI view.")
             }
@@ -174,10 +235,10 @@ package final class NativeDeviceChrome {
     /// Fits the chrome to `size`, in the display's native orientation.
     package func layout(for display: RemoteDeviceDisplay, fitting size: CGSize) throws -> Layout? {
         if let applied, applied.display == display, applied.size == size { return applied.layout }
-        let displaySize = try unsafe makeSize.unsafeInvoke(display.pixelSize, display.scale)
-        try unsafe apply.unsafeInvoke(on: model, chrome, displaySize, size)
-        let layout = try unsafe readLayout.unsafeInvoke(on: model).map {
-            Layout(size: try unsafe fullFrame.unsafeInvoke(on: $0).size, screen: try unsafe framebufferFrame.unsafeInvoke(on: $0))
+        let displaySize = try unsafe bindings.makeSize.unsafeInvoke(display.pixelSize, display.scale)
+        try unsafe bindings.apply.unsafeInvoke(on: model, chrome, displaySize, size)
+        let layout = try unsafe bindings.readLayout.unsafeInvoke(on: model).map {
+            Layout(size: try unsafe bindings.fullFrame.unsafeInvoke(on: $0).size, screen: try unsafe bindings.framebufferFrame.unsafeInvoke(on: $0))
         }
         applied = (display, size, layout)
         return layout

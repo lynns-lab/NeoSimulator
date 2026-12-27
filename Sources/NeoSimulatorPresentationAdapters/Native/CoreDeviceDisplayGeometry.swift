@@ -474,24 +474,12 @@ package final class NativeDeviceCanvas {
                 guard await iterator.next() != nil else { throw CancellationError() }
             }
         }
-        var margin: CGFloat = 0
-        for display in displays {
-            let chromeIdentifier = try unsafe frame.chromeIdentifier.unsafeInvoke(on: display)
-            guard chromeIdentifier != nil else { continue }
+        let panels = try displays.compactMap { display -> (identifier: String, size: CGSize)? in
+            guard let identifier = try unsafe frame.chromeIdentifier.unsafeInvoke(on: display) else { return nil }
             let size = try unsafe bindings.displaySize.unsafeInvoke(on: bindings.makeDisplay.unsafeInvoke(display, nil))
-            let descriptor = RemoteDeviceDisplay(pixelSize: try unsafe bindings.pixelSize.unsafeInvoke(on: size),
-                scale: try unsafe frame.scale.unsafeInvoke(on: size), chromeIdentifier: chromeIdentifier, maskIdentifier: nil)
-            guard let resources = try RemoteDeviceChromeResources(display: descriptor, productType: nil) else { return nil }
-            let chrome = try await NativeDeviceChrome(resources: resources)
-            let points = CGSize(width: descriptor.pixelSize.width / descriptor.scale,
-                                height: descriptor.pixelSize.height / descriptor.scale)
-            guard let layout = try chrome.layout(for: descriptor,
-                fitting: CGSize(width: points.width * 2, height: points.height * 2)) else { return nil }
-            let scale = layout.screen.width / points.width
-            margin = max(margin, max(layout.screen.minX, layout.screen.minY,
-                layout.size.width - layout.screen.maxX, layout.size.height - layout.screen.maxY) / scale)
+            return (identifier, try unsafe bindings.pointSize.unsafeInvoke(on: size))
         }
-        return margin
+        return try await NativeDeviceChrome.frameMargin(for: panels)
     }
 
     /// Reads the display when a capture starts: CoreDevice may report no displays until it finds the booted device.
