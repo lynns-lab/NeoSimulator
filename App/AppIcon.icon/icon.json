@@ -1,12 +1,37 @@
 {
-  "fill" : {
-    "automatic-gradient" : "extended-srgb:0.00000,0.53333,1.00000,1.00000"
-  },
+  "fill-specializations" : [
+    {
+      "value" : {
+        "linear-gradient" : [
+          "display-p3:0.29000,0.64300,1.00000,1.00000",
+          "srgb:0.14900,0.45100,1.00000,1.00000"
+        ]
+      }
+    },
+    {
+      "appearance" : "dark",
+      "value" : "system-dark"
+    }
+  ],
   "groups" : [
     {
       "blur-material" : 0.6,
       "layers" : [
         {
+          "fill-specializations" : [
+            {
+              "value" : "automatic"
+            },
+            {
+              "appearance" : "dark",
+              "value" : {
+                "linear-gradient" : [
+                  "display-p3:0.29000,0.64300,1.00000,1.00000",
+                  "srgb:0.14900,0.45100,1.00000,1.00000"
+                ]
+              }
+            }
+          ],
           "glass" : true,
           "image-name" : "iphone.svg",
           "name" : "iPhone",
@@ -37,6 +62,20 @@
       "blur-material" : 0.5,
       "layers" : [
         {
+          "fill-specializations" : [
+            {
+              "value" : "automatic"
+            },
+            {
+              "appearance" : "dark",
+              "value" : {
+                "linear-gradient" : [
+                  "display-p3:0.29000,0.64300,1.00000,1.00000",
+                  "srgb:0.14900,0.45100,1.00000,1.00000"
+                ]
+              }
+            }
+          ],
           "glass" : true,
           "image-name" : "vision-pro.svg",
           "name" : "Vision Pro",
@@ -67,6 +106,20 @@
       "blur-material" : 0.5,
       "layers" : [
         {
+          "fill-specializations" : [
+            {
+              "value" : "automatic"
+            },
+            {
+              "appearance" : "dark",
+              "value" : {
+                "linear-gradient" : [
+                  "display-p3:0.29000,0.64300,1.00000,1.00000",
+                  "srgb:0.14900,0.45100,1.00000,1.00000"
+                ]
+              }
+            }
+          ],
           "glass" : true,
           "image-name" : "ipad.svg",
           "name" : "iPad",
@@ -98,7 +151,21 @@
       "hidden" : false,
       "layers" : [
         {
-          "glass" : true,
+          "fill-specializations" : [
+            {
+              "value" : "automatic"
+            },
+            {
+              "appearance" : "dark",
+              "value" : {
+                "linear-gradient" : [
+                  "display-p3:0.34100,0.65900,0.98400,1.00000",
+                  "srgb:0.29400,0.54100,0.98800,1.00000"
+                ]
+              }
+            }
+          ],
+          "glass" : false,
           "image-name" : "blueprint-grid.svg",
           "name" : "Blueprint Grid",
           "opacity" : 0.5
